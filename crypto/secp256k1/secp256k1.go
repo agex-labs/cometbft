@@ -8,9 +8,9 @@ import (
 	"io"
 	"math/big"
 
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
-	"golang.org/x/crypto/ripemd160" //nolint: gosec,staticcheck // necessary for Bitcoin address format
+	secp256k1 "github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"golang.org/x/crypto/ripemd160" //nolint: staticcheck // necessary for Bitcoin address format
 
 	"github.com/cometbft/cometbft/crypto"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -35,17 +35,17 @@ var _ crypto.PrivKey = PrivKey{}
 // PrivKey implements PrivKey.
 type PrivKey []byte
 
-// Bytes marshals the private key using amino encoding.
+// Bytes marshalls the private key using amino encoding.
 func (privKey PrivKey) Bytes() []byte {
-	return privKey
+	return []byte(privKey)
 }
 
 // PubKey performs the point-scalar multiplication from the privKey on the
 // generator point to get the pubkey.
 func (privKey PrivKey) PubKey() crypto.PubKey {
-	secpPrivKey := secp256k1.PrivKeyFromBytes(privKey)
+	_, pubkeyObject := secp256k1.PrivKeyFromBytes(privKey)
 
-	pk := secpPrivKey.PubKey().SerializeCompressed()
+	pk := pubkeyObject.SerializeCompressed()
 
 	return PubKey(pk)
 }
@@ -83,13 +83,13 @@ func genPrivKey(rand io.Reader) PrivKey {
 
 		d.SetBytes(privKeyBytes[:])
 		// break if we found a valid point (i.e. > 0 and < N == curverOrder)
-		isValidFieldElement := 0 < d.Sign() && d.Cmp(secp256k1.Params().N) < 0
+		isValidFieldElement := 0 < d.Sign() && d.Cmp(secp256k1.S256().N) < 0
 		if isValidFieldElement {
 			break
 		}
 	}
 
-	return privKeyBytes[:]
+	return PrivKey(privKeyBytes[:])
 }
 
 var one = new(big.Int).SetInt64(1)
@@ -111,7 +111,7 @@ func GenPrivKeySecp256k1(secret []byte) PrivKey {
 	// https://apps.nsa.gov/iaarchive/library/ia-guidance/ia-solutions-for-classified/algorithm-guidance/suite-b-implementers-guide-to-fips-186-3-ecdsa.cfm
 	// see also https://github.com/golang/go/blob/0380c9ad38843d523d9c9804fe300cb7edd7cd3c/src/crypto/ecdsa/ecdsa.go#L89-L101
 	fe := new(big.Int).SetBytes(secHash[:])
-	n := new(big.Int).Sub(secp256k1.Params().N, one)
+	n := new(big.Int).Sub(secp256k1.S256().N, one)
 	fe.Mod(fe, n)
 	fe.Add(fe, one)
 
@@ -120,16 +120,18 @@ func GenPrivKeySecp256k1(secret []byte) PrivKey {
 	// copy feB over to fixed 32 byte privKey32 and pad (if necessary)
 	copy(privKey32[32-len(feB):32], feB)
 
-	return privKey32
+	return PrivKey(privKey32)
 }
 
 // Sign creates an ECDSA signature on curve Secp256k1, using SHA256 on the msg.
 // The returned signature will be of the form R || S (in lower-S form).
 func (privKey PrivKey) Sign(msg []byte) ([]byte, error) {
-	priv := secp256k1.PrivKeyFromBytes(privKey)
+	priv, _ := secp256k1.PrivKeyFromBytes(privKey)
 
-	sum := sha256.Sum256(msg)
-	sig := ecdsa.SignCompact(priv, sum[:], false)
+	sig, err := ecdsa.SignCompact(priv, crypto.Sha256(msg), false)
+	if err != nil {
+		return nil, err
+	}
 
 	// remove the first byte which is compactSigRecoveryCode
 	return sig[1:], nil
@@ -162,12 +164,12 @@ func (pubKey PubKey) Address() crypto.Address {
 	hasherRIPEMD160 := ripemd160.New()
 	_, _ = hasherRIPEMD160.Write(sha) // does not error
 
-	return hasherRIPEMD160.Sum(nil)
+	return crypto.Address(hasherRIPEMD160.Sum(nil))
 }
 
 // Bytes returns the pubkey marshaled with amino encoding.
 func (pubKey PubKey) Bytes() []byte {
-	return pubKey
+	return []byte(pubKey)
 }
 
 func (pubKey PubKey) String() string {
@@ -199,11 +201,11 @@ func (pubKey PubKey) VerifySignature(msg []byte, sigStr []byte) bool {
 
 	// parse the signature:
 	signature := signatureFromBytes(sigStr)
-	// Reject malleable signatures. libsecp256k1 does this check but decred doesn't.
+	// Reject malleable signatures. libsecp256k1 does this check but btcec doesn't.
 	// see: https://github.com/ethereum/go-ethereum/blob/f9401ae011ddf7f8d2d95020b7446c17f8d98dc1/crypto/signature_nocgo.go#L90-L93
 	// Serialize() would negate S value if it is over half order.
 	// Hence, if the signature is different after Serialize() if should be rejected.
-	modifiedSignature, parseErr := ecdsa.ParseDERSignature(signature.Serialize())
+	var modifiedSignature, parseErr = ecdsa.ParseDERSignature(signature.Serialize())
 	if parseErr != nil {
 		return false
 	}

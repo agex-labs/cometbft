@@ -1,7 +1,6 @@
 package p2p
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/libs/cmap"
-	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/rand"
 	"github.com/cometbft/cometbft/libs/service"
 	"github.com/cometbft/cometbft/p2p/conn"
@@ -100,8 +98,6 @@ type Switch struct {
 	mlc     *metricsLabelCache
 }
 
-var _ Switcher = (*Switch)(nil)
-
 // NetAddress returns the address the switch is listening on.
 func (sw *Switch) NetAddress() *NetAddress {
 	addr := sw.transport.NetAddress()
@@ -117,6 +113,7 @@ func NewSwitch(
 	transport Transport,
 	options ...SwitchOption,
 ) *Switch {
+
 	sw := &Switch{
 		config:               cfg,
 		reactors:             make(map[string]Reactor),
@@ -134,7 +131,7 @@ func NewSwitch(
 		mlc:                  newMetricsLabelCache(),
 	}
 
-	// Ensure we have a completely indeterministic PRNG.
+	// Ensure we have a completely undeterministic PRNG.
 	sw.rng = rand.NewRand()
 
 	sw.BaseService = *service.NewBaseService(nil, "P2P Switch", sw)
@@ -208,9 +205,8 @@ func (sw *Switch) Reactors() map[string]Reactor {
 
 // Reactor returns the reactor with the given name.
 // NOTE: Not goroutine safe.
-func (sw *Switch) Reactor(name string) (Reactor, bool) {
-	reactor, ok := sw.reactors[name]
-	return reactor, ok
+func (sw *Switch) Reactor(name string) Reactor {
+	return sw.reactors[name]
 }
 
 // SetNodeInfo sets the switch's NodeInfo for checking compatibility and handshaking with other nodes.
@@ -253,7 +249,7 @@ func (sw *Switch) OnStart() error {
 // OnStop implements BaseService. It stops all peers and reactors.
 func (sw *Switch) OnStop() {
 	// Stop peers
-	for _, p := range sw.peers.Copy() {
+	for _, p := range sw.peers.List() {
 		sw.stopAndRemovePeer(p, nil)
 	}
 
@@ -261,7 +257,7 @@ func (sw *Switch) OnStop() {
 	sw.Logger.Debug("Switch: Stopping reactors")
 	for _, reactor := range sw.reactors {
 		if err := reactor.Stop(); err != nil {
-			sw.Logger.Error("error while stopped reactor", "reactor", reactor, "err", err)
+			sw.Logger.Error("error while stopped reactor", "reactor", reactor, "error", err)
 		}
 	}
 }
@@ -278,21 +274,18 @@ func (sw *Switch) OnStop() {
 func (sw *Switch) Broadcast(e Envelope) chan bool {
 	sw.Logger.Debug("Broadcast", "channel", e.ChannelID)
 
+	peers := sw.peers.List()
 	var wg sync.WaitGroup
-	successChan := make(chan bool, sw.peers.Size())
+	wg.Add(len(peers))
+	successChan := make(chan bool, len(peers))
 
-	sw.peers.ForEach(func(p Peer) {
-		wg.Add(1) // Incrementing by one is safer.
-		go func(peer Peer) {
+	for _, peer := range peers {
+		go func(p Peer) {
 			defer wg.Done()
-			success := peer.Send(e)
-			// For rare cases where PeerSet changes between a call to `peers.Size()` and `peers.ForEach()`.
-			select {
-			case successChan <- success:
-			default:
-			}
-		}(p)
-	})
+			success := p.Send(e)
+			successChan <- success
+		}(peer)
+	}
 
 	go func() {
 		wg.Wait()
@@ -302,46 +295,21 @@ func (sw *Switch) Broadcast(e Envelope) chan bool {
 	return successChan
 }
 
-// BroadcastAsync runs a go routine for each attempted send, which will block
-// trying to send for defaultSendTimeoutSeconds.
-//
-// NOTE: BroadcastAsync uses goroutines, so order of broadcast may not be
-// preserved.
-func (sw *Switch) BroadcastAsync(e Envelope) {
-	sw.Logger.Debug("Broadcast", "channel", e.ChannelID)
-
-	sw.peers.ForEach(func(p Peer) {
-		go func(peer Peer) {
-			success := peer.Send(e)
-			_ = success
-		}(p)
-	})
-}
-
-// TryBroadcast runs a go routine for each attempted send.
-// If the send queue of the destination channel and peer are full, the message
-// will not be sent. To make sure that messages are indeed sent to all
-// destination, use `Broadcast`.
-//
-// NOTE: TryBroadcast uses goroutines, so order of broadcast may not be preserved.
-func (sw *Switch) TryBroadcast(e Envelope) {
-	sw.peers.ForEach(func(p Peer) {
-		go func(peer Peer) {
-			peer.TrySend(e)
-		}(p)
-	})
-}
-
 // NumPeers returns the count of outbound/inbound and outbound-dialing peers.
 // unconditional peers are not counted here.
 func (sw *Switch) NumPeers() (outbound, inbound, dialing int) {
-	sw.peers.ForEach(func(peer Peer) {
-		if peer.IsOutbound() && !sw.IsPeerUnconditional(peer.ID()) {
-			outbound++
-		} else if !sw.IsPeerUnconditional(peer.ID()) {
-			inbound++
+	peers := sw.peers.List()
+	for _, peer := range peers {
+		if peer.IsOutbound() {
+			if !sw.IsPeerUnconditional(peer.ID()) {
+				outbound++
+			}
+		} else {
+			if !sw.IsPeerUnconditional(peer.ID()) {
+				inbound++
+			}
 		}
-	})
+	}
 	dialing = sw.dialing.Size()
 	return
 }
@@ -362,9 +330,9 @@ func (sw *Switch) Peers() IPeerSet {
 }
 
 // StopPeerForError disconnects from a peer due to external error.
-// If the peer is persistent, or the error is transient, it will attempt to reconnect.
+// If the peer is persistent, it will attempt to reconnect.
 // TODO: make record depending on reason.
-func (sw *Switch) StopPeerForError(peer Peer, reason any) {
+func (sw *Switch) StopPeerForError(peer Peer, reason interface{}) {
 	if !peer.IsRunning() {
 		return
 	}
@@ -372,41 +340,21 @@ func (sw *Switch) StopPeerForError(peer Peer, reason any) {
 	sw.Logger.Error("Stopping peer for error", "peer", peer, "err", reason)
 	sw.stopAndRemovePeer(peer, reason)
 
-	shouldReconnect := false
-
 	if peer.IsPersistent() {
-		shouldReconnect = true
-		sw.Logger.Debug("Will reconnect to persistent peer", "peer", peer, "err", reason)
-	} else if errTransient, ok := TransientErrorFromAny(reason); ok {
-		shouldReconnect = true
-		sw.Logger.Debug("Will reconnect to peer after transient error", "peer", peer, "err", errTransient.Err)
-	}
-
-	// guard reconnect logic
-	if !shouldReconnect {
-		return
-	}
-
-	var addr *NetAddress
-
-	// socket address for outbound peers
-	if peer.IsOutbound() {
-		addr = peer.SocketAddr()
-	} else {
-		// self-reported address for inbound peers
-		var err error
-		addr, err = peer.NodeInfo().NetAddress()
-		if err != nil {
-			sw.Logger.Error(
-				"Wanted to reconnect to inbound peer, but self-reported address is wrong",
-				"peer", peer,
-				"err", err,
-			)
-			return
+		var addr *NetAddress
+		if peer.IsOutbound() { // socket address for outbound peers
+			addr = peer.SocketAddr()
+		} else { // self-reported address for inbound peers
+			var err error
+			addr, err = peer.NodeInfo().NetAddress()
+			if err != nil {
+				sw.Logger.Error("Wanted to reconnect to inbound peer, but self-reported address is wrong",
+					"peer", peer, "err", err)
+				return
+			}
 		}
+		go sw.reconnectToPeer(addr)
 	}
-
-	go sw.reconnectToPeer(addr)
 }
 
 // StopPeerGracefully disconnects from a peer gracefully.
@@ -416,15 +364,12 @@ func (sw *Switch) StopPeerGracefully(peer Peer) {
 	sw.stopAndRemovePeer(peer, nil)
 }
 
-func (sw *Switch) stopAndRemovePeer(peer Peer, reason any) {
-	// Returning early if the peer is already stopped prevents data races because
-	// this function may be called from multiple places at once.
+func (sw *Switch) stopAndRemovePeer(peer Peer, reason interface{}) {
+	sw.transport.Cleanup(peer)
 	if err := peer.Stop(); err != nil {
-		sw.Logger.Error("error stopping peer", "peer", peer.ID(), "err", err)
-		return
+		sw.Logger.Error("error while stopping peer", "error", err) // TODO: should return error to be handled accordingly
 	}
 
-	sw.transport.Cleanup(peer)
 	for _, reactor := range sw.reactors {
 		reactor.RemovePeer(peer, reason)
 	}
@@ -433,19 +378,17 @@ func (sw *Switch) stopAndRemovePeer(peer Peer, reason any) {
 	// reconnect to our node and the switch calls InitPeer before
 	// RemovePeer is finished.
 	// https://github.com/tendermint/tendermint/issues/3338
-	if !sw.peers.Remove(peer) {
+	if sw.peers.Remove(peer) {
+		sw.metrics.Peers.Add(float64(-1))
+	} else {
 		// Removal of the peer has failed. The function above sets a flag within the peer to mark this.
 		// We keep this message here as information to the developer.
-		sw.Logger.Debug("error on peer removal", "peer", peer.ID())
-		return
+		sw.Logger.Debug("error on peer removal", ",", "peer", peer.ID())
 	}
-
-	sw.metrics.Peers.Add(float64(-1))
 }
 
 // reconnectToPeer tries to reconnect to the addr, first repeatedly
-// with a fixed interval (approximately 2 minutes), then with
-// exponential backoff (approximately close to 24 hours).
+// with a fixed interval, then with exponential backoff.
 // If no success after all that, it stops trying, and leaves it
 // to the PEX/Addrbook to find the peer with the addr again
 // NOTE: this will keep trying even if the handshake or auth fails.
@@ -461,7 +404,6 @@ func (sw *Switch) reconnectToPeer(addr *NetAddress) {
 
 	start := time.Now()
 	sw.Logger.Info("Reconnecting to peer", "addr", addr)
-
 	for i := 0; i < reconnectAttempts; i++ {
 		if !sw.IsRunning() {
 			return
@@ -482,7 +424,7 @@ func (sw *Switch) reconnectToPeer(addr *NetAddress) {
 
 	sw.Logger.Error("Failed to reconnect to peer. Beginning exponential backoff",
 		"addr", addr, "elapsed", time.Since(start))
-	for i := 1; i <= reconnectBackOffAttempts; i++ {
+	for i := 0; i < reconnectBackOffAttempts; i++ {
 		if !sw.IsRunning() {
 			return
 		}
@@ -686,10 +628,6 @@ func (sw *Switch) IsPeerPersistent(na *NetAddress) bool {
 		}
 	}
 	return false
-}
-
-func (sw *Switch) Log() log.Logger {
-	return sw.Logger
 }
 
 func (sw *Switch) acceptRoutine() {
@@ -904,8 +842,8 @@ func (sw *Switch) addPeer(p Peer) error {
 	// so that if Receive errors, we will find the peer and remove it.
 	// Add should not err since we already checked peers.Has().
 	if err := sw.peers.Add(p); err != nil {
-		var errPeerRemoval ErrPeerRemoval
-		if errors.As(err, &errPeerRemoval) {
+		switch err.(type) {
+		case ErrPeerRemoval:
 			sw.Logger.Error("Error starting peer ",
 				" err ", "Peer has already errored and removal was attempted.",
 				"peer", p.ID())

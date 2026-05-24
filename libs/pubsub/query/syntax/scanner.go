@@ -99,7 +99,7 @@ func (s *Scanner) Next() error {
 		}
 		if '0' <= ch && ch <= '9' {
 			return s.scanNumber(ch)
-		} else if isFirstTagRune(ch) {
+		} else if isTagRune(ch) {
 			return s.scanTagLike(ch)
 		}
 		switch ch {
@@ -266,18 +266,15 @@ func (s *Scanner) scanDatestamp() error {
 func (s *Scanner) scanWhile(ok func(rune) bool) error {
 	for {
 		ch, err := s.rune()
-
-		switch {
-		case err == io.EOF:
+		if err == io.EOF {
 			return nil
-		case err != nil:
+		} else if err != nil {
 			return s.fail(err)
-		case !ok(ch):
+		} else if !ok(ch) {
 			s.unrune()
 			return nil
-		default:
-			s.buf.WriteRune(ch)
 		}
+		s.buf.WriteRune(ch)
 	}
 }
 
@@ -305,11 +302,7 @@ func (s *Scanner) invalid(ch rune) error {
 func isDigit(r rune) bool { return '0' <= r && r <= '9' }
 
 func isTagRune(r rune) bool {
-	return r == '.' || r == '_' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r)
-}
-
-func isFirstTagRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	return r == '.' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 func isTimeRune(r rune) bool {

@@ -11,8 +11,6 @@ import (
 	"github.com/cosmos/gogoproto/proto"
 	gogotypes "github.com/cosmos/gogoproto/types"
 
-	cmterrors "github.com/cometbft/cometbft/types/errors"
-
 	dbm "github.com/cometbft/cometbft-db"
 
 	clist "github.com/cometbft/cometbft/libs/clist"
@@ -297,7 +295,7 @@ func (evpool *Pool) isPending(evidence types.Evidence) bool {
 func (evpool *Pool) addPendingEvidence(ev types.Evidence) error {
 	evpb, err := types.EvidenceToProto(ev)
 	if err != nil {
-		return cmterrors.ErrMsgToProto{MessageName: "Evidence", Err: err}
+		return fmt.Errorf("unable to convert to proto, err: %w", err)
 	}
 
 	evBytes, err := evpb.Marshal()
@@ -526,7 +524,7 @@ func (evpool *Pool) processConsensusBuffer(state sm.State) {
 		}
 
 		if err := evpool.addPendingEvidence(dve); err != nil {
-			evpool.logger.Error("failed to flush evidence from consensus buffer to pending list", "err", err)
+			evpool.logger.Error("failed to flush evidence from consensus buffer to pending list: %w", err)
 			continue
 		}
 

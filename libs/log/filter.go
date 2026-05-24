@@ -7,7 +7,6 @@ type level byte
 const (
 	levelDebug level = 1 << iota
 	levelInfo
-	levelWarn
 	levelError
 )
 
@@ -19,8 +18,8 @@ type filter struct {
 }
 
 type keyval struct {
-	key   any
-	value any
+	key   interface{}
+	value interface{}
 }
 
 // NewFilter wraps next and implements filtering. See the commentary on the
@@ -39,7 +38,7 @@ func NewFilter(next Logger, options ...Option) Logger {
 	return l
 }
 
-func (l *filter) Info(msg string, keyvals ...any) {
+func (l *filter) Info(msg string, keyvals ...interface{}) {
 	levelAllowed := l.allowed&levelInfo != 0
 	if !levelAllowed {
 		return
@@ -47,25 +46,15 @@ func (l *filter) Info(msg string, keyvals ...any) {
 	l.next.Info(msg, keyvals...)
 }
 
-func (l *filter) Debug(msg string, keyvals ...any) {
-	if LogDebug {
-		levelAllowed := l.allowed&levelDebug != 0
-		if !levelAllowed {
-			return
-		}
-		l.next.Debug(msg, keyvals...)
-	}
-}
-
-func (l *filter) Warn(msg string, keyvals ...any) {
-	levelAllowed := l.allowed&levelWarn != 0
+func (l *filter) Debug(msg string, keyvals ...interface{}) {
+	levelAllowed := l.allowed&levelDebug != 0
 	if !levelAllowed {
 		return
 	}
-	l.next.Warn(msg, keyvals...)
+	l.next.Debug(msg, keyvals...)
 }
 
-func (l *filter) Error(msg string, keyvals ...any) {
+func (l *filter) Error(msg string, keyvals ...interface{}) {
 	levelAllowed := l.allowed&levelError != 0
 	if !levelAllowed {
 		return
@@ -93,7 +82,7 @@ func (l *filter) Error(msg string, keyvals ...any) {
 //					log.AllowError(),
 //					log.AllowInfoWith("module", "crypto"), log.AllowNoneWith("user", "Sam"))
 //			 logger.With("user", "Sam").With("module", "crypto").Info("Hello") # produces "I... Hello module=crypto user=Sam"
-func (l *filter) With(keyvals ...any) Logger {
+func (l *filter) With(keyvals ...interface{}) Logger {
 	keyInAllowedKeyvals := false
 
 	for i := len(keyvals) - 2; i >= 0; i -= 2 {
@@ -148,14 +137,12 @@ func AllowLevel(lvl string) (Option, error) {
 		return AllowDebug(), nil
 	case "info":
 		return AllowInfo(), nil
-	case "warn":
-		return AllowWarn(), nil
 	case "error":
 		return AllowError(), nil
 	case "none":
 		return AllowNone(), nil
 	default:
-		return nil, fmt.Errorf("expected either \"debug\", \"info\", \"warn\", \"error\" or \"none\" level, given %s", lvl)
+		return nil, fmt.Errorf("expected either \"info\", \"debug\", \"error\" or \"none\" level, given %s", lvl)
 	}
 }
 
@@ -164,19 +151,14 @@ func AllowAll() Option {
 	return AllowDebug()
 }
 
-// AllowDebug allows error, warn, info and debug level log events to pass.
+// AllowDebug allows error, info and debug level log events to pass.
 func AllowDebug() Option {
-	return allowed(levelError | levelWarn | levelInfo | levelDebug)
+	return allowed(levelError | levelInfo | levelDebug)
 }
 
-// AllowInfo allows error, warn and info level log events to pass.
+// AllowInfo allows error and info level log events to pass.
 func AllowInfo() Option {
-	return allowed(levelError | levelWarn | levelInfo)
-}
-
-// AllowWarn allows error and warn level log events to pass.
-func AllowWarn() Option {
-	return allowed(levelError | levelWarn)
+	return allowed(levelError | levelInfo)
 }
 
 // AllowError allows only error level log events to pass.
@@ -193,29 +175,22 @@ func allowed(allowed level) Option {
 	return func(l *filter) { l.allowed = allowed }
 }
 
-// AllowDebugWith allows error, warn, info and debug level log events to pass for a specific key value pair.
-func AllowDebugWith(key any, value any) Option {
-	return func(l *filter) {
-		l.allowedKeyvals[keyval{key, value}] = levelError | levelWarn | levelInfo | levelDebug
-	}
+// AllowDebugWith allows error, info and debug level log events to pass for a specific key value pair.
+func AllowDebugWith(key interface{}, value interface{}) Option {
+	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = levelError | levelInfo | levelDebug }
 }
 
-// AllowInfoWith allows error, warn and info level log events to pass for a specific key value pair.
-func AllowInfoWith(key any, value any) Option {
-	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = levelError | levelWarn | levelInfo }
-}
-
-// AllowWarnWith allows error and warn level log events to pass for a specific key value pair.
-func AllowWarnWith(key any, value any) Option {
-	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = levelError | levelWarn }
+// AllowInfoWith allows error and info level log events to pass for a specific key value pair.
+func AllowInfoWith(key interface{}, value interface{}) Option {
+	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = levelError | levelInfo }
 }
 
 // AllowErrorWith allows only error level log events to pass for a specific key value pair.
-func AllowErrorWith(key any, value any) Option {
+func AllowErrorWith(key interface{}, value interface{}) Option {
 	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = levelError }
 }
 
 // AllowNoneWith allows no leveled log events to pass for a specific key value pair.
-func AllowNoneWith(key any, value any) Option {
+func AllowNoneWith(key interface{}, value interface{}) Option {
 	return func(l *filter) { l.allowedKeyvals[keyval{key, value}] = 0 }
 }

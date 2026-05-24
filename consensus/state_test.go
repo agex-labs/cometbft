@@ -43,15 +43,15 @@ x * TestFullRoundNil - 1 val, full round of nil
 x * TestFullRound2 - 2 vals, both required for full round
 LockSuite
 x * TestLockNoPOL - 2 vals, 4 rounds. one val locked, precommits nil every round except first.
-x * TestLockPOLRelock - 4 vals, one precommits, other 3 polka at next round, so we unlock and precommit the polka
-x * TestLockPOLUnlock - 4 vals, one precommits, other 3 polka nil at next round, so we unlock and precommit nil
+x * TestLockPOLRelock - 4 vals, one precommits, other 3 polka at next round, so we unlock and precomit the polka
+x * TestLockPOLUnlock - 4 vals, one precommits, other 3 polka nil at next round, so we unlock and precomit nil
 x * TestLockPOLSafety1 - 4 vals. We shouldn't change lock based on polka at earlier round
 x * TestLockPOLSafety2 - 4 vals. After unlocking, we shouldn't relock based on polka at earlier round
   * TestNetworkLock - once +1/3 precommits, network should be locked
   * TestNetworkLockPOL - once +1/3 precommits, the block with more recent polka is committed
 SlashingSuite
 x * TestSlashingPrevotes - a validator prevoting twice in a round gets slashed
-x * TestSlashingPrecommits - a validator precommitting twice in a round gets slashed
+x * TestSlashingPrecommits - a validator precomitting twice in a round gets slashed
 CatchupSuite
   * TestCatchup - if we might be behind and we've seen any 2/3 prevotes, round skip to new round, precommit, or prevote
 HaltSuite
@@ -84,9 +84,10 @@ func TestStateProposerSelection0(t *testing.T) {
 	}
 
 	// Wait for complete proposal.
-	blockID := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
 
-	signAddVotes(cs1, cmtproto.PrecommitType, blockID.Hash, blockID.PartSetHeader, true, vss[1:]...)
+	rs := cs1.GetRoundState()
+	signAddVotes(cs1, cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, vss[1:]...)
 
 	// Wait for new round so next validator is set.
 	ensureNewRound(newRoundCh, height+1, 0)
@@ -187,7 +188,8 @@ func TestStateEnterProposeYesPrivValidator(t *testing.T) {
 }
 
 func TestStateBadProposal(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(2)
 	height, round := cs1.Height, cs1.Round
@@ -255,7 +257,7 @@ func TestStateBadProposal(t *testing.T) {
 }
 
 func TestStateOversizedBlock(t *testing.T) {
-	const maxBytes = int64(types.BlockPartSizeBytes)
+	const maxBytes = 2000
 
 	for _, testCase := range []struct {
 		name      string
@@ -301,12 +303,6 @@ func TestStateOversizedBlock(t *testing.T) {
 				totalBytes += len(part.Bytes)
 			}
 
-			maxBlockParts := maxBytes / int64(types.BlockPartSizeBytes)
-			if maxBytes > maxBlockParts*int64(types.BlockPartSizeBytes) {
-				maxBlockParts++
-			}
-			numBlockParts := int64(propBlockParts.Total())
-
 			if err := cs1.SetProposalAndBlock(proposal, propBlock, propBlockParts, "some peer"); err != nil {
 				t.Fatal(err)
 			}
@@ -314,8 +310,7 @@ func TestStateOversizedBlock(t *testing.T) {
 			// start the machine
 			startTestRound(cs1, height, round)
 
-			t.Log("Block Sizes;", "Limit", maxBytes, "Current", totalBytes)
-			t.Log("Proposal Parts;", "Maximum", maxBlockParts, "Current", numBlockParts)
+			t.Log("Block Sizes;", "Limit", cs1.state.ConsensusParams.Block.MaxBytes, "Current", totalBytes)
 
 			validateHash := propBlock.Hash()
 			lockedRound := int32(1)
@@ -330,11 +325,6 @@ func TestStateOversizedBlock(t *testing.T) {
 			}
 			ensurePrevote(voteCh, height, round)
 			validatePrevote(t, cs1, round, vss[0], validateHash)
-
-			// Should not accept a Proposal with too many block parts
-			if numBlockParts > maxBlockParts {
-				require.Nil(t, cs1.Proposal)
-			}
 
 			bps, err := propBlock.MakePartSet(partSize)
 			require.NoError(t, err)
@@ -380,7 +370,8 @@ func TestStateFullRound1(t *testing.T) {
 
 	ensureNewRound(newRoundCh, height, round)
 
-	propBlockHash := ensureNewProposal(propCh, height, round).Hash
+	ensureNewProposal(propCh, height, round)
+	propBlockHash := cs.GetRoundState().ProposalBlock.Hash()
 
 	ensurePrevote(voteCh, height, round) // wait for prevote
 	validatePrevote(t, cs, round, vss[0], propBlockHash)
@@ -450,7 +441,8 @@ func TestStateFullRound2(t *testing.T) {
 // two validators, 4 rounds.
 // two vals take turns proposing. val1 locks on first one, precommits nil on everything else
 func TestStateLockNoPOL(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(2)
 	vs2 := vss[1]
@@ -474,9 +466,10 @@ func TestStateLockNoPOL(t *testing.T) {
 
 	ensureNewRound(newRoundCh, height, round)
 
-	blockID := ensureNewProposal(proposalCh, height, round)
-	theBlockHash := blockID.Hash
-	thePartSetHeader := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	roundState := cs1.GetRoundState()
+	theBlockHash := roundState.ProposalBlock.Hash()
+	thePartSetHeader := roundState.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round) // prevote
 
@@ -653,7 +646,8 @@ func TestStateLockNoPOL(t *testing.T) {
 // in round two: v1 prevotes the same block that the node is locked on
 // the others prevote a new block hence v1 changes lock and precommits the new block with the others
 func TestStateLockPOLRelock(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -682,9 +676,10 @@ func TestStateLockPOLRelock(t *testing.T) {
 	startTestRound(cs1, height, round)
 
 	ensureNewRound(newRoundCh, height, round)
-	blockID := ensureNewProposal(proposalCh, height, round)
-	theBlockHash := blockID.Hash
-	theBlockParts := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
+	theBlockHash := rs.ProposalBlock.Hash()
+	theBlockParts := rs.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round) // prevote
 
@@ -715,7 +710,7 @@ func TestStateLockPOLRelock(t *testing.T) {
 	ensureNewTimeout(timeoutWaitCh, height, round, cs1.config.Precommit(round).Nanoseconds())
 
 	round++ // moving to the next round
-	// XXX: this isn't guaranteed to get there before the timeoutPropose ...
+	// XXX: this isnt guaranteed to get there before the timeoutPropose ...
 	if err := cs1.SetProposalAndBlock(prop, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
@@ -751,9 +746,10 @@ func TestStateLockPOLRelock(t *testing.T) {
 	ensureNewRound(newRoundCh, height+1, 0)
 }
 
-// 4 vals, one precommits, other 3 polka at next round, so we unlock and precommit the polka
+// 4 vals, one precommits, other 3 polka at next round, so we unlock and precomit the polka
 func TestStateLockPOLUnlock(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -781,9 +777,10 @@ func TestStateLockPOLUnlock(t *testing.T) {
 	startTestRound(cs1, height, round)
 	ensureNewRound(newRoundCh, height, round)
 
-	blockID := ensureNewProposal(proposalCh, height, round)
-	theBlockHash := blockID.Hash
-	theBlockParts := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
+	theBlockHash := rs.ProposalBlock.Hash()
+	theBlockParts := rs.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round)
 	validatePrevote(t, cs1, round, vss[0], theBlockHash)
@@ -805,7 +802,7 @@ func TestStateLockPOLUnlock(t *testing.T) {
 
 	// timeout to new round
 	ensureNewTimeout(timeoutWaitCh, height, round, cs1.config.Precommit(round).Nanoseconds())
-	rs := cs1.GetRoundState()
+	rs = cs1.GetRoundState()
 	lockedBlockHash := rs.LockedBlock.Hash()
 
 	incrementRound(vs2, vs3, vs4)
@@ -817,7 +814,7 @@ func TestStateLockPOLUnlock(t *testing.T) {
 		Round2 (vs2, C) // B nil nil nil // nil nil nil _
 		cs1 unlocks!
 	*/
-	//XXX: this isn't guaranteed to get there before the timeoutPropose ...
+	//XXX: this isnt guaranteed to get there before the timeoutPropose ...
 	if err := cs1.SetProposalAndBlock(prop, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +844,8 @@ func TestStateLockPOLUnlock(t *testing.T) {
 // v1 should unlock and precommit nil. In the third round another block is proposed, all vals
 // prevote and now v1 can lock onto the third block and precommit that
 func TestStateLockPOLUnlockOnUnknownBlock(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -872,9 +870,10 @@ func TestStateLockPOLUnlockOnUnknownBlock(t *testing.T) {
 	startTestRound(cs1, height, round)
 
 	ensureNewRound(newRoundCh, height, round)
-	blockID := ensureNewProposal(proposalCh, height, round)
-	firstBlockHash := blockID.Hash
-	firstBlockParts := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
+	firstBlockHash := rs.ProposalBlock.Hash()
+	firstBlockParts := rs.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round) // prevote
 
@@ -977,7 +976,8 @@ func TestStateLockPOLUnlockOnUnknownBlock(t *testing.T) {
 // then a polka at round 2 that we lock on
 // then we see the polka from round 1 but shouldn't unlock
 func TestStateLockPOLSafety1(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -1032,7 +1032,7 @@ func TestStateLockPOLSafety1(t *testing.T) {
 	round++ // moving to the next round
 	ensureNewRound(newRoundCh, height, round)
 
-	// XXX: this isn't guaranteed to get there before the timeoutPropose ...
+	// XXX: this isnt guaranteed to get there before the timeoutPropose ...
 	if err := cs1.SetProposalAndBlock(prop, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
@@ -1102,7 +1102,8 @@ func TestStateLockPOLSafety1(t *testing.T) {
 // What we want:
 // dont see P0, lock on P1 at R1, dont unlock using P0 at R2
 func TestStateLockPOLSafety2(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -1187,7 +1188,7 @@ func TestStateLockPOLSafety2(t *testing.T) {
 	ensureNewRound(newRoundCh, height, round)
 	t.Log("### ONTO Round 2")
 	/*Round2
-	// now we see the polka from round 1, but we shouldn't unlock
+	// now we see the polka from round 1, but we shouldnt unlock
 	*/
 	ensureNewProposal(proposalCh, height, round)
 
@@ -1357,7 +1358,8 @@ func TestSetValidBlockOnDelayedPrevote(t *testing.T) {
 // P0 miss to lock B as Proposal Block is missing, but set valid block to B after
 // receiving delayed Block Proposal.
 func TestSetValidBlockOnDelayedProposal(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -1450,10 +1452,11 @@ func TestProcessProposalAccept(t *testing.T) {
 			startTestRound(cs1, cs1.Height, round)
 			ensureNewRound(newRoundCh, height, round)
 
-			blockID := ensureNewProposal(proposalCh, height, round)
+			ensureNewProposal(proposalCh, height, round)
+			rs := cs1.GetRoundState()
 			var prevoteHash cmtbytes.HexBytes
 			if !testCase.expectedNilPrevote {
-				prevoteHash = blockID.Hash
+				prevoteHash = rs.ProposalBlock.Hash()
 			}
 			ensurePrevoteMatch(t, voteCh, height, round, prevoteHash)
 		})
@@ -1507,20 +1510,20 @@ func TestExtendVoteCalledWhenEnabled(t *testing.T) {
 
 			startTestRound(cs1, cs1.Height, round)
 			ensureNewRound(newRoundCh, height, round)
-			proposalBlockID := ensureNewProposal(proposalCh, height, round)
+			ensureNewProposal(proposalCh, height, round)
 
 			m.AssertNotCalled(t, "ExtendVote", mock.Anything, mock.Anything)
 
+			rs := cs1.GetRoundState()
+
 			blockID := types.BlockID{
-				Hash:          proposalBlockID.Hash,
-				PartSetHeader: proposalBlockID.PartSetHeader,
+				Hash:          rs.ProposalBlock.Hash(),
+				PartSetHeader: rs.ProposalBlockParts.Header(),
 			}
 			signAddVotes(cs1, cmtproto.PrevoteType, blockID.Hash, blockID.PartSetHeader, false, vss[1:]...)
 			ensurePrevoteMatch(t, voteCh, height, round, blockID.Hash)
 
 			ensurePrecommit(voteCh, height, round)
-
-			rs := cs1.GetRoundState()
 
 			if testCase.enabled {
 				m.AssertCalled(t, "ExtendVote", context.TODO(), &abci.RequestExtendVote{
@@ -1589,18 +1592,17 @@ func TestVerifyVoteExtensionNotCalledOnAbsentPrecommit(t *testing.T) {
 
 	startTestRound(cs1, cs1.Height, round)
 	ensureNewRound(newRoundCh, height, round)
-	proposalBlockID := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
 
 	blockID := types.BlockID{
-		Hash:          proposalBlockID.Hash,
-		PartSetHeader: proposalBlockID.PartSetHeader,
+		Hash:          rs.ProposalBlock.Hash(),
+		PartSetHeader: rs.ProposalBlockParts.Header(),
 	}
 	signAddVotes(cs1, cmtproto.PrevoteType, blockID.Hash, blockID.PartSetHeader, false, vss...)
 	ensurePrevoteMatch(t, voteCh, height, round, blockID.Hash)
 
 	ensurePrecommit(voteCh, height, round)
-
-	rs := cs1.GetRoundState()
 
 	m.AssertCalled(t, "ExtendVote", context.TODO(), &abci.RequestExtendVote{
 		Height:             height,
@@ -1675,10 +1677,12 @@ func TestPrepareProposalReceivesVoteExtensions(t *testing.T) {
 
 	startTestRound(cs1, height, round)
 	ensureNewRound(newRoundCh, height, round)
-	proposalBlockID := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
+
+	rs := cs1.GetRoundState()
 	blockID := types.BlockID{
-		Hash:          proposalBlockID.Hash,
-		PartSetHeader: proposalBlockID.PartSetHeader,
+		Hash:          rs.ProposalBlock.Hash(),
+		PartSetHeader: rs.ProposalBlockParts.Header(),
 	}
 	signAddVotes(cs1, cmtproto.PrevoteType, blockID.Hash, blockID.PartSetHeader, false, vss[1:]...)
 
@@ -1722,7 +1726,7 @@ func TestPrepareProposalReceivesVoteExtensions(t *testing.T) {
 		}
 		extSignBytes, err := protoio.MarshalDelimited(&cve)
 		require.NoError(t, err)
-		pubKey, err := vss[i].GetPubKey()
+		pubKey, err := vss[i].PrivValidator.GetPubKey()
 		require.NoError(t, err)
 		require.True(t, pubKey.VerifySignature(extSignBytes, vote.ExtensionSignature))
 	}
@@ -1775,7 +1779,8 @@ func TestFinalizeBlockCalled(t *testing.T) {
 
 			startTestRound(cs1, cs1.Height, round)
 			ensureNewRound(newRoundCh, height, round)
-			proposalBlockID := ensureNewProposal(proposalCh, height, round)
+			ensureNewProposal(proposalCh, height, round)
+			rs := cs1.GetRoundState()
 
 			blockID := types.BlockID{}
 			nextRound := round + 1
@@ -1784,13 +1789,13 @@ func TestFinalizeBlockCalled(t *testing.T) {
 				nextRound = 0
 				nextHeight = height + 1
 				blockID = types.BlockID{
-					Hash:          proposalBlockID.Hash,
-					PartSetHeader: proposalBlockID.PartSetHeader,
+					Hash:          rs.ProposalBlock.Hash(),
+					PartSetHeader: rs.ProposalBlockParts.Header(),
 				}
 			}
 
 			signAddVotes(cs1, cmtproto.PrevoteType, blockID.Hash, blockID.PartSetHeader, false, vss[1:]...)
-			ensurePrevoteMatch(t, voteCh, height, round, proposalBlockID.Hash)
+			ensurePrevoteMatch(t, voteCh, height, round, rs.ProposalBlock.Hash())
 
 			signAddVotes(cs1, cmtproto.PrecommitType, blockID.Hash, blockID.PartSetHeader, true, vss[1:]...)
 			ensurePrecommit(voteCh, height, round)
@@ -1891,11 +1896,12 @@ func TestVoteExtensionEnableHeight(t *testing.T) {
 
 			startTestRound(cs1, cs1.Height, round)
 			ensureNewRound(newRoundCh, height, round)
-			proposalBlockID := ensureNewProposal(proposalCh, height, round)
+			ensureNewProposal(proposalCh, height, round)
+			rs := cs1.GetRoundState()
 
 			// sign all of the votes
-			signAddVotes(cs1, cmtproto.PrevoteType, proposalBlockID.Hash, proposalBlockID.PartSetHeader, false, vss[1:]...)
-			ensurePrevoteMatch(t, voteCh, height, round, proposalBlockID.Hash)
+			signAddVotes(cs1, cmtproto.PrevoteType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), false, vss[1:]...)
+			ensurePrevoteMatch(t, voteCh, height, round, rs.ProposalBlock.Hash())
 
 			var ext []byte
 			if testCase.hasExtension {
@@ -1903,7 +1909,7 @@ func TestVoteExtensionEnableHeight(t *testing.T) {
 			}
 
 			for _, vs := range vss[1:] {
-				vote, err := vs.signVote(cmtproto.PrecommitType, proposalBlockID.Hash, proposalBlockID.PartSetHeader, ext, testCase.hasExtension)
+				vote, err := vs.signVote(cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), ext, testCase.hasExtension)
 				require.NoError(t, err)
 				addVotes(cs1, vote)
 			}
@@ -1918,38 +1924,6 @@ func TestVoteExtensionEnableHeight(t *testing.T) {
 			m.AssertExpectations(t)
 		})
 	}
-}
-
-// TestStateDoesntCrashOnInvalidVote tests that the state does not crash when
-// receiving an invalid vote. In particular, one with the incorrect
-// ValidatorIndex.
-func TestStateDoesntCrashOnInvalidVote(t *testing.T) {
-	cs, vss := randState(2)
-	height, round := cs.Height, cs.Round
-	// create dummy peer
-	peer := p2pmock.NewPeer(nil)
-
-	startTestRound(cs, height, round)
-
-	_, propBlock := decideProposal(context.Background(), t, cs, vss[0], height, round)
-	propBlockParts, err := propBlock.MakePartSet(types.BlockPartSizeBytes)
-	assert.NoError(t, err)
-
-	vote := signVote(vss[1], cmtproto.PrecommitType, propBlock.Hash(), propBlockParts.Header(), true)
-
-	// Non-existent validator index
-	vote.ValidatorIndex = int32(len(vss))
-
-	voteMessage := &VoteMessage{vote}
-	assert.NotPanics(t, func() {
-		cs.handleMsg(msgInfo{voteMessage, peer.ID()})
-	})
-
-	added, err := cs.AddVote(vote, peer.ID())
-	assert.False(t, added)
-	assert.NoError(t, err)
-	// TODO: uncomment once we punish peer and return an error
-	// assert.Equal(t, ErrInvalidVote{Reason: "ValidatorIndex 2 is out of bounds [0, 2)"}, err)
 }
 
 // 4 vals, 3 Nil Precommits at P0
@@ -2076,7 +2050,8 @@ func TestWaitTimeoutProposeOnNilPolkaForTheCurrentRound(t *testing.T) {
 // What we want:
 // P0 emit NewValidBlock event upon receiving 2/3+ Precommit for B but hasn't received block B yet
 func TestEmitNewValidBlockEventOnCommitWithoutBlock(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -2112,7 +2087,8 @@ func TestEmitNewValidBlockEventOnCommitWithoutBlock(t *testing.T) {
 // P0 receives 2/3+ Precommit for B for round 0, while being in round 1. It emits NewValidBlock event.
 // After receiving block, it executes block and moves to the next height.
 func TestCommitFromPreviousRound(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	cs1, vss := randState(4)
 	vs2, vs3, vs4 := vss[1], vss[2], vss[3]
@@ -2190,9 +2166,10 @@ func TestStartNextHeightCorrectlyAfterTimeout(t *testing.T) {
 	startTestRound(cs1, height, round)
 	ensureNewRound(newRoundCh, height, round)
 
-	blockID := ensureNewProposal(proposalCh, height, round)
-	theBlockHash := blockID.Hash
-	theBlockParts := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
+	theBlockHash := rs.ProposalBlock.Hash()
+	theBlockParts := rs.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round)
 	validatePrevote(t, cs1, round, vss[0], theBlockHash)
@@ -2220,7 +2197,7 @@ func TestStartNextHeightCorrectlyAfterTimeout(t *testing.T) {
 	cs1.txNotifier.(*fakeTxNotifier).Notify()
 
 	ensureNewTimeout(timeoutProposeCh, height+1, round, cs1.config.Propose(round).Nanoseconds())
-	rs := cs1.GetRoundState()
+	rs = cs1.GetRoundState()
 	assert.False(
 		t,
 		rs.TriggeredTimeoutPrecommit,
@@ -2228,7 +2205,8 @@ func TestStartNextHeightCorrectlyAfterTimeout(t *testing.T) {
 }
 
 func TestResetTimeoutPrecommitUponNewHeight(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	config.Consensus.SkipTimeoutCommit = false
 	cs1, vss := randState(4)
@@ -2251,9 +2229,10 @@ func TestResetTimeoutPrecommitUponNewHeight(t *testing.T) {
 	startTestRound(cs1, height, round)
 	ensureNewRound(newRoundCh, height, round)
 
-	blockID := ensureNewProposal(proposalCh, height, round)
-	theBlockHash := blockID.Hash
-	theBlockParts := blockID.PartSetHeader
+	ensureNewProposal(proposalCh, height, round)
+	rs := cs1.GetRoundState()
+	theBlockHash := rs.ProposalBlock.Hash()
+	theBlockParts := rs.ProposalBlockParts.Header()
 
 	ensurePrevote(voteCh, height, round)
 	validatePrevote(t, cs1, round, vss[0], theBlockHash)
@@ -2279,7 +2258,7 @@ func TestResetTimeoutPrecommitUponNewHeight(t *testing.T) {
 	}
 	ensureNewProposal(proposalCh, height+1, 0)
 
-	rs := cs1.GetRoundState()
+	rs = cs1.GetRoundState()
 	assert.False(
 		t,
 		rs.TriggeredTimeoutPrecommit,
@@ -2405,7 +2384,7 @@ func TestStateHalt1(t *testing.T) {
 	validatePrecommit(t, cs1, round, round, vss[0], propBlock.Hash(), propBlock.Hash())
 
 	// add precommits from the rest
-	signAddVotes(cs1, cmtproto.PrecommitType, nil, types.PartSetHeader{}, true, vs2) // didn't receive proposal
+	signAddVotes(cs1, cmtproto.PrecommitType, nil, types.PartSetHeader{}, true, vs2) // didnt receive proposal
 	signAddVotes(cs1, cmtproto.PrecommitType, propBlock.Hash(), propBlockParts.Header(), true, vs3)
 	// we receive this later, but vs3 might receive it earlier and with ours will go to commit!
 	precommit4 := signVote(vs4, cmtproto.PrecommitType, propBlock.Hash(), propBlockParts.Header(), true)
@@ -2479,40 +2458,6 @@ func TestStateOutputsBlockPartsStats(t *testing.T) {
 		t.Errorf("should not output stats message after receiving the known block part!")
 	case <-time.After(50 * time.Millisecond):
 	}
-}
-
-func TestProposalBlockPartsHeightConsistency(t *testing.T) {
-	cs, _ := randState(1)
-
-	block, err := cs.state.MakeBlock(
-		cs.Height+1,
-		nil,
-		&types.Commit{},
-		nil,
-		cs.privValidatorPubKey.Address(),
-	)
-	require.NoError(t, err)
-
-	parts, err := block.MakePartSet(types.BlockPartSizeBytes)
-	require.NoError(t, err)
-
-	cs.ProposalBlockParts = types.NewPartSetFromHeader(parts.Header())
-
-	var lastErr error
-	for i := 0; i < int(parts.Total()); i++ {
-		_, err := cs.addProposalBlockPart(&BlockPartMessage{
-			Height: cs.Height,
-			Round:  cs.Round,
-			Part:   parts.GetPart(i),
-		}, "")
-		if err != nil {
-			lastErr = err
-		}
-	}
-
-	require.Error(t, lastErr)
-	require.Contains(t, lastErr.Error(), "height mismatch")
-	require.Nil(t, cs.ProposalBlock)
 }
 
 func TestStateOutputVoteStats(t *testing.T) {
@@ -2607,14 +2552,13 @@ func findBlockSizeLimit(t *testing.T, height, maxBytes int64, cs *State, partSiz
 	}
 	softMaxDataBytes := int(types.MaxDataBytes(maxBytes, 0, 0))
 	for i := softMaxDataBytes; i < softMaxDataBytes*2; i++ {
-		propBlock, err := cs.state.MakeBlock(
+		propBlock := cs.state.MakeBlock(
 			height,
 			[]types.Tx{[]byte("a=" + strings.Repeat("o", i-2))},
 			&types.Commit{},
 			nil,
 			cs.privValidatorPubKey.Address(),
 		)
-		require.NoError(t, err)
 
 		propBlockParts, err := propBlock.MakePartSet(partSize)
 		require.NoError(t, err)
@@ -2629,58 +2573,4 @@ func findBlockSizeLimit(t *testing.T, height, maxBytes int64, cs *State, partSiz
 	}
 	require.Fail(t, "We shouldn't hit the end of the loop")
 	return nil, nil
-}
-
-// countingWAL is a WAL spy that records which messages triggered Write vs WriteSync.
-type countingWAL struct {
-	nilWAL
-	writes     []WALMessage
-	writeSyncs []WALMessage
-}
-
-func (w *countingWAL) Write(msg WALMessage) error {
-	w.writes = append(w.writes, msg)
-	return nil
-}
-
-func (w *countingWAL) WriteSync(msg WALMessage) error {
-	w.writeSyncs = append(w.writeSyncs, msg)
-	return nil
-}
-
-// TestWALSelectiveFsync checks WAL dispatch for internal message types.
-func TestWALSelectiveFsync(t *testing.T) {
-	cwal := &countingWAL{}
-	cs := &State{wal: cwal}
-
-	messages := []msgInfo{
-		{Msg: &VoteMessage{Vote: &types.Vote{}}},
-		{Msg: &ProposalMessage{Proposal: &types.Proposal{}}},
-		{Msg: &BlockPartMessage{Height: 1, Round: 0, Part: &types.Part{Index: 0}}},
-		{Msg: &ingestVerifiedBlockRequest{}},
-	}
-
-	for _, mi := range messages {
-		require.NotPanics(t, func() {
-			cs.writeInternalMsgToWAL(mi)
-		})
-	}
-
-	// VoteMessage and ProposalMessage should have used WriteSync
-	require.Len(t, cwal.writeSyncs, 2)
-	assert.IsType(t, &VoteMessage{}, cwal.writeSyncs[0].(msgInfo).Msg)
-	assert.IsType(t, &ProposalMessage{}, cwal.writeSyncs[1].(msgInfo).Msg)
-
-	// BlockPartMessage should have used Write (no fsync)
-	require.Len(t, cwal.writes, 1)
-	assert.IsType(t, &BlockPartMessage{}, cwal.writes[0].(msgInfo).Msg)
-}
-
-func TestWALSelectiveFsyncUnexpectedTypePanics(t *testing.T) {
-	cs := &State{wal: &countingWAL{}}
-	unknown := msgInfo{Msg: &HasVoteMessage{}}
-
-	require.Panics(t, func() {
-		cs.writeInternalMsgToWAL(unknown)
-	})
 }

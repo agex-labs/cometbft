@@ -15,11 +15,9 @@ import (
 	"time"
 
 	"github.com/cometbft/cometbft/crypto"
-	"github.com/cometbft/cometbft/crypto/bls12381"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/crypto/secp256k1"
 	rpchttp "github.com/cometbft/cometbft/rpc/client/http"
-	"github.com/cometbft/cometbft/types"
 
 	_ "embed"
 )
@@ -61,8 +59,8 @@ const (
 	PerturbationRestart    Perturbation = "restart"
 	PerturbationUpgrade    Perturbation = "upgrade"
 
-	EvidenceAgeHeight int64         = 14
-	EvidenceAgeTime   time.Duration = 1500 * time.Millisecond
+	EvidenceAgeHeight int64         = 7
+	EvidenceAgeTime   time.Duration = 500 * time.Millisecond
 )
 
 // Testnet represents a single testnet.
@@ -81,7 +79,6 @@ type Testnet struct {
 	LoadTxSizeBytes                                      int
 	LoadTxBatchSize                                      int
 	LoadTxConnections                                    int
-	LoadMaxTxs                                           int
 	ABCIProtocol                                         string
 	PrepareProposalDelay                                 time.Duration
 	ProcessProposalDelay                                 time.Duration
@@ -89,46 +86,39 @@ type Testnet struct {
 	VoteExtensionDelay                                   time.Duration
 	FinalizeBlockDelay                                   time.Duration
 	UpgradeVersion                                       string
-	LogLevel                                             string
-	LogFormat                                            string
 	Prometheus                                           bool
-	BlockMaxBytes                                        int64
 	VoteExtensionsEnableHeight                           int64
 	VoteExtensionsUpdateHeight                           int64
-	VoteExtensionSize                                    uint
 	ExperimentalMaxGossipConnectionsToPersistentPeers    uint
 	ExperimentalMaxGossipConnectionsToNonPersistentPeers uint
 }
 
 // Node represents a CometBFT node in a testnet.
 type Node struct {
-	Name                  string
-	Version               string
-	Testnet               *Testnet
-	Mode                  Mode
-	PrivvalKey            crypto.PrivKey
-	NodeKey               crypto.PrivKey
-	InternalIP            net.IP
-	ExternalIP            net.IP
-	ProxyPort             uint32
-	StartAt               int64
-	BlockSyncVersion      string
-	BlockSyncAdaptiveSync bool
-	StateSync             bool
-	Database              string
-	ABCIProtocol          Protocol
-	PrivvalProtocol       Protocol
-	PersistInterval       uint64
-	SnapshotInterval      uint64
-	RetainBlocks          uint64
-	Seeds                 []*Node
-	PersistentPeers       []*Node
-	Perturbations         []Perturbation
-	SendNoLoad            bool
-	Prometheus            bool
-	UseLibp2p             bool
-	MempoolType           string
-	PrometheusProxyPort   uint32
+	Name                string
+	Version             string
+	Testnet             *Testnet
+	Mode                Mode
+	PrivvalKey          crypto.PrivKey
+	NodeKey             crypto.PrivKey
+	InternalIP          net.IP
+	ExternalIP          net.IP
+	ProxyPort           uint32
+	StartAt             int64
+	BlockSyncVersion    string
+	StateSync           bool
+	Database            string
+	ABCIProtocol        Protocol
+	PrivvalProtocol     Protocol
+	PersistInterval     uint64
+	SnapshotInterval    uint64
+	RetainBlocks        uint64
+	Seeds               []*Node
+	PersistentPeers     []*Node
+	Perturbations       []Perturbation
+	SendNoLoad          bool
+	Prometheus          bool
+	PrometheusProxyPort uint32
 }
 
 // LoadTestnet loads a testnet from a manifest file, using the filename to
@@ -165,12 +155,10 @@ func NewTestnetFromManifest(manifest Manifest, file string, ifd InfrastructureDa
 		Validators:                 map[*Node]int64{},
 		ValidatorUpdates:           map[int64]map[*Node]int64{},
 		Nodes:                      []*Node{},
-		KeyType:                    manifest.KeyType,
 		Evidence:                   manifest.Evidence,
 		LoadTxSizeBytes:            manifest.LoadTxSizeBytes,
 		LoadTxBatchSize:            manifest.LoadTxBatchSize,
 		LoadTxConnections:          manifest.LoadTxConnections,
-		LoadMaxTxs:                 manifest.LoadMaxTxs,
 		ABCIProtocol:               manifest.ABCIProtocol,
 		PrepareProposalDelay:       manifest.PrepareProposalDelay,
 		ProcessProposalDelay:       manifest.ProcessProposalDelay,
@@ -178,25 +166,17 @@ func NewTestnetFromManifest(manifest Manifest, file string, ifd InfrastructureDa
 		VoteExtensionDelay:         manifest.VoteExtensionDelay,
 		FinalizeBlockDelay:         manifest.FinalizeBlockDelay,
 		UpgradeVersion:             manifest.UpgradeVersion,
-		LogLevel:                   manifest.LogLevel,
-		LogFormat:                  manifest.LogFormat,
 		Prometheus:                 manifest.Prometheus,
-		BlockMaxBytes:              manifest.BlockMaxBytes,
 		VoteExtensionsEnableHeight: manifest.VoteExtensionsEnableHeight,
 		VoteExtensionsUpdateHeight: manifest.VoteExtensionsUpdateHeight,
-		VoteExtensionSize:          manifest.VoteExtensionSize,
 		ExperimentalMaxGossipConnectionsToPersistentPeers:    manifest.ExperimentalMaxGossipConnectionsToPersistentPeers,
 		ExperimentalMaxGossipConnectionsToNonPersistentPeers: manifest.ExperimentalMaxGossipConnectionsToNonPersistentPeers,
 	}
-
 	if len(manifest.KeyType) != 0 {
 		testnet.KeyType = manifest.KeyType
 	}
 	if manifest.InitialHeight > 0 {
 		testnet.InitialHeight = manifest.InitialHeight
-	}
-	if testnet.KeyType == "" {
-		testnet.KeyType = ed25519.KeyType
 	}
 	if testnet.ABCIProtocol == "" {
 		testnet.ABCIProtocol = string(ProtocolBuiltin)
@@ -230,30 +210,27 @@ func NewTestnetFromManifest(manifest Manifest, file string, ifd InfrastructureDa
 		}
 
 		node := &Node{
-			Name:                  name,
-			Version:               v,
-			Testnet:               testnet,
-			PrivvalKey:            keyGen.Generate(manifest.KeyType),
-			NodeKey:               keyGen.Generate("ed25519"),
-			InternalIP:            ind.IPAddress,
-			ExternalIP:            extIP,
-			ProxyPort:             ind.Port,
-			Mode:                  ModeValidator,
-			Database:              "goleveldb",
-			ABCIProtocol:          Protocol(testnet.ABCIProtocol),
-			PrivvalProtocol:       ProtocolFile,
-			StartAt:               nodeManifest.StartAt,
-			BlockSyncVersion:      nodeManifest.BlockSyncVersion,
-			BlockSyncAdaptiveSync: nodeManifest.BlockSyncAdaptiveSync,
-			StateSync:             nodeManifest.StateSync,
-			PersistInterval:       1,
-			SnapshotInterval:      nodeManifest.SnapshotInterval,
-			RetainBlocks:          nodeManifest.RetainBlocks,
-			Perturbations:         []Perturbation{},
-			SendNoLoad:            nodeManifest.SendNoLoad,
-			UseLibp2p:             nodeManifest.UseLibp2p,
-			MempoolType:           nodeManifest.MempoolType,
-			Prometheus:            testnet.Prometheus,
+			Name:             name,
+			Version:          v,
+			Testnet:          testnet,
+			PrivvalKey:       keyGen.Generate(manifest.KeyType),
+			NodeKey:          keyGen.Generate("ed25519"),
+			InternalIP:       ind.IPAddress,
+			ExternalIP:       extIP,
+			ProxyPort:        ind.Port,
+			Mode:             ModeValidator,
+			Database:         "goleveldb",
+			ABCIProtocol:     Protocol(testnet.ABCIProtocol),
+			PrivvalProtocol:  ProtocolFile,
+			StartAt:          nodeManifest.StartAt,
+			BlockSyncVersion: nodeManifest.BlockSyncVersion,
+			StateSync:        nodeManifest.StateSync,
+			PersistInterval:  1,
+			SnapshotInterval: nodeManifest.SnapshotInterval,
+			RetainBlocks:     nodeManifest.RetainBlocks,
+			Perturbations:    []Perturbation{},
+			SendNoLoad:       nodeManifest.SendNoLoad,
+			Prometheus:       testnet.Prometheus,
 		}
 		if node.StartAt == testnet.InitialHeight {
 			node.StartAt = 0 // normalize to 0 for initial nodes, since code expects this
@@ -366,9 +343,6 @@ func (t Testnet) Validate() error {
 	if len(t.Nodes) == 0 {
 		return errors.New("network has no nodes")
 	}
-	if t.BlockMaxBytes > types.MaxBlockSizeBytes {
-		return fmt.Errorf("value of BlockMaxBytes cannot be higher than %d", types.MaxBlockSizeBytes)
-	}
 	if t.VoteExtensionsUpdateHeight < -1 {
 		return fmt.Errorf("value of VoteExtensionsUpdateHeight must be positive, 0 (InitChain), "+
 			"or -1 (Genesis); update height %d", t.VoteExtensionsUpdateHeight)
@@ -444,7 +418,7 @@ func (n Node) Validate(testnet Testnet) error {
 		return fmt.Errorf("invalid block sync setting %q", n.BlockSyncVersion)
 	}
 	switch n.Database {
-	case "goleveldb", "cleveldb", "rocksdb", "badgerdb":
+	case "goleveldb", "cleveldb", "boltdb", "rocksdb", "badgerdb":
 	default:
 		return fmt.Errorf("invalid database setting %q", n.Database)
 	}
@@ -629,18 +603,12 @@ func (g *keyGenerator) Generate(keyType string) crypto.PrivKey {
 		panic(err) // this shouldn't happen
 	}
 	switch keyType {
-	case secp256k1.KeyType:
+	case "secp256k1":
 		return secp256k1.GenPrivKeySecp256k1(seed)
-	case bls12381.KeyType:
-		pk, err := bls12381.GenPrivKeyFromSecret(seed)
-		if err != nil {
-			panic(fmt.Sprintf("unrecoverable error when generating key; key type %s, err %v", bls12381.KeyType, err))
-		}
-		return pk
-	case ed25519.KeyType:
+	case "", "ed25519":
 		return ed25519.GenPrivKeyFromSecret(seed)
 	default:
-		return ed25519.GenPrivKeyFromSecret(seed) // default fall back to ed25519 if not specified
+		panic("KeyType not supported") // should not make it this far
 	}
 }
 

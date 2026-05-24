@@ -29,7 +29,7 @@ type JSONRPCIntID int
 func (JSONRPCIntID) isJSONRPCID()      {}
 func (id JSONRPCIntID) String() string { return fmt.Sprintf("%d", id) }
 
-func idFromInterface(idInterface any) (jsonrpcid, error) {
+func idFromInterface(idInterface interface{}) (jsonrpcid, error) {
 	switch id := idInterface.(type) {
 	case string:
 		return JSONRPCStringID(id), nil
@@ -52,16 +52,16 @@ type RPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      jsonrpcid       `json:"id,omitempty"`
 	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"` // must be map[string]any or []any
+	Params  json.RawMessage `json:"params"` // must be map[string]interface{} or []interface{}
 }
 
 // UnmarshalJSON custom JSON unmarshalling due to jsonrpcid being string or int
 func (req *RPCRequest) UnmarshalJSON(data []byte) error {
 	unsafeReq := struct {
 		JSONRPC string          `json:"jsonrpc"`
-		ID      any             `json:"id,omitempty"`
+		ID      interface{}     `json:"id,omitempty"`
 		Method  string          `json:"method"`
-		Params  json.RawMessage `json:"params"` // must be map[string]any or []any
+		Params  json.RawMessage `json:"params"` // must be map[string]interface{} or []interface{}
 	}{}
 
 	err := json.Unmarshal(data, &unsafeReq)
@@ -98,8 +98,8 @@ func (req RPCRequest) String() string {
 	return fmt.Sprintf("RPCRequest{%s %s/%X}", req.ID, req.Method, req.Params)
 }
 
-func MapToRequest(id jsonrpcid, method string, params map[string]any) (RPCRequest, error) {
-	paramsMap := make(map[string]json.RawMessage, len(params))
+func MapToRequest(id jsonrpcid, method string, params map[string]interface{}) (RPCRequest, error) {
+	var paramsMap = make(map[string]json.RawMessage, len(params))
 	for name, value := range params {
 		valueJSON, err := cmtjson.Marshal(value)
 		if err != nil {
@@ -116,8 +116,8 @@ func MapToRequest(id jsonrpcid, method string, params map[string]any) (RPCReques
 	return NewRPCRequest(id, method, payload), nil
 }
 
-func ArrayToRequest(id jsonrpcid, method string, params []any) (RPCRequest, error) {
-	paramsMap := make([]json.RawMessage, len(params))
+func ArrayToRequest(id jsonrpcid, method string, params []interface{}) (RPCRequest, error) {
+	var paramsMap = make([]json.RawMessage, len(params))
 	for i, value := range params {
 		valueJSON, err := cmtjson.Marshal(value)
 		if err != nil {
@@ -162,7 +162,7 @@ type RPCResponse struct {
 func (resp *RPCResponse) UnmarshalJSON(data []byte) error {
 	unsafeResp := &struct {
 		JSONRPC string          `json:"jsonrpc"`
-		ID      any             `json:"id,omitempty"`
+		ID      interface{}     `json:"id,omitempty"`
 		Result  json.RawMessage `json:"result,omitempty"`
 		Error   *RPCError       `json:"error,omitempty"`
 	}{}
@@ -184,7 +184,7 @@ func (resp *RPCResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func NewRPCSuccessResponse(id jsonrpcid, res any) RPCResponse {
+func NewRPCSuccessResponse(id jsonrpcid, res interface{}) RPCResponse {
 	var rawMsg json.RawMessage
 
 	if res != nil {

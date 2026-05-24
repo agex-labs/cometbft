@@ -1,7 +1,6 @@
 package conn
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/cipher"
 	crand "crypto/rand"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	gogotypes "github.com/cosmos/gogoproto/types"
+	pool "github.com/libp2p/go-buffer-pool"
 	"github.com/oasisprotocol/curve25519-voi/primitives/merlin"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -43,11 +43,6 @@ const (
 	labelEphemeralUpperPublicKey = "EPHEMERAL_UPPER_PUBLIC_KEY"
 	labelDHSecret                = "DH_SECRET"
 	labelSecretConnectionMac     = "SECRET_CONNECTION_MAC"
-
-	defaultWriteBufferSize = 128 * 1024
-	// try to read the biggest logical packet we can get, in one read.
-	// biggest logical packet is encoding_overhead(64kb).
-	defaultReadBufferSize = 65 * 1024
 )
 
 var (
@@ -66,15 +61,13 @@ var (
 // Otherwise they are vulnerable to MITM.
 // (TODO(ismail): see also https://github.com/tendermint/tendermint/issues/3010)
 type SecretConnection struct {
+
 	// immutable
 	recvAead cipher.AEAD
 	sendAead cipher.AEAD
 
 	remPubKey crypto.PubKey
-
-	conn       io.ReadWriteCloser
-	connWriter *bufio.Writer
-	connReader io.Reader
+	conn      io.ReadWriteCloser
 
 	// net.Conn must be thread safe:
 	// https://golang.org/pkg/net/#Conn.
@@ -83,16 +76,12 @@ type SecretConnection struct {
 	// are independent, so we can use two mtxs.
 	// All .Read are covered by recvMtx,
 	// all .Write are covered by sendMtx.
-	recvMtx         cmtsync.Mutex
-	recvBuffer      []byte
-	recvNonce       *[aeadNonceSize]byte
-	recvFrame       []byte
-	recvSealedFrame []byte
+	recvMtx    cmtsync.Mutex
+	recvBuffer []byte
+	recvNonce  *[aeadNonceSize]byte
 
-	sendMtx         cmtsync.Mutex
-	sendNonce       *[aeadNonceSize]byte
-	sendFrame       []byte
-	sendSealedFrame []byte
+	sendMtx   cmtsync.Mutex
+	sendNonce *[aeadNonceSize]byte
 }
 
 // MakeSecretConnection performs handshake and returns a new authenticated
@@ -101,7 +90,9 @@ type SecretConnection struct {
 // Caller should call conn.Close()
 // See docs/sts-final.pdf for more information.
 func MakeSecretConnection(conn io.ReadWriteCloser, locPrivKey crypto.PrivKey) (*SecretConnection, error) {
-	locPubKey := locPrivKey.PubKey()
+	var (
+		locPubKey = locPrivKey.PubKey()
+	)
 
 	// Generate ephemeral keys for perfect forward secrecy.
 	locEphPub, locEphPriv := genEphKeys()
@@ -153,18 +144,12 @@ func MakeSecretConnection(conn io.ReadWriteCloser, locPrivKey crypto.PrivKey) (*
 	}
 
 	sc := &SecretConnection{
-		conn:            conn,
-		connWriter:      bufio.NewWriterSize(conn, defaultWriteBufferSize),
-		connReader:      bufio.NewReaderSize(conn, defaultReadBufferSize),
-		recvBuffer:      nil,
-		recvNonce:       new([aeadNonceSize]byte),
-		sendNonce:       new([aeadNonceSize]byte),
-		recvAead:        recvAead,
-		sendAead:        sendAead,
-		recvFrame:       make([]byte, totalFrameSize),
-		recvSealedFrame: make([]byte, aeadSizeOverhead+totalFrameSize),
-		sendFrame:       make([]byte, totalFrameSize),
-		sendSealedFrame: make([]byte, aeadSizeOverhead+totalFrameSize),
+		conn:       conn,
+		recvBuffer: nil,
+		recvNonce:  new([aeadNonceSize]byte),
+		sendNonce:  new([aeadNonceSize]byte),
+		recvAead:   recvAead,
+		sendAead:   sendAead,
 	}
 
 	// Sign the challenge bytes for authentication.
@@ -202,10 +187,15 @@ func (sc *SecretConnection) RemotePubKey() crypto.PubKey {
 func (sc *SecretConnection) Write(data []byte) (n int, err error) {
 	sc.sendMtx.Lock()
 	defer sc.sendMtx.Unlock()
-	sealedFrame, frame := sc.sendSealedFrame, sc.sendFrame
 
 	for 0 < len(data) {
 		if err := func() error {
+			var sealedFrame = pool.Get(aeadSizeOverhead + totalFrameSize)
+			var frame = pool.Get(totalFrameSize)
+			defer func() {
+				pool.Put(sealedFrame)
+				pool.Put(frame)
+			}()
 			var chunk []byte
 			if dataMaxSize < len(data) {
 				chunk = data[:dataMaxSize]
@@ -223,7 +213,7 @@ func (sc *SecretConnection) Write(data []byte) (n int, err error) {
 			incrNonce(sc.sendNonce)
 			// end encryption
 
-			_, err = sc.connWriter.Write(sealedFrame)
+			_, err = sc.conn.Write(sealedFrame)
 			if err != nil {
 				return err
 			}
@@ -233,7 +223,6 @@ func (sc *SecretConnection) Write(data []byte) (n int, err error) {
 			return n, err
 		}
 	}
-	sc.connWriter.Flush()
 	return n, err
 }
 
@@ -250,15 +239,17 @@ func (sc *SecretConnection) Read(data []byte) (n int, err error) {
 	}
 
 	// read off the conn
-	sealedFrame := sc.recvSealedFrame
-	_, err = io.ReadFull(sc.connReader, sealedFrame)
+	var sealedFrame = pool.Get(aeadSizeOverhead + totalFrameSize)
+	defer pool.Put(sealedFrame)
+	_, err = io.ReadFull(sc.conn, sealedFrame)
 	if err != nil {
 		return n, err
 	}
 
 	// decrypt the frame.
 	// reads and updates the sc.recvNonce
-	frame := sc.recvFrame
+	var frame = pool.Get(totalFrameSize)
+	defer pool.Put(frame)
 	_, err = sc.recvAead.Open(frame[:0], sc.recvNonce[:], sealedFrame, nil)
 	if err != nil {
 		return n, fmt.Errorf("failed to decrypt SecretConnection: %w", err)
@@ -268,11 +259,11 @@ func (sc *SecretConnection) Read(data []byte) (n int, err error) {
 
 	// copy checkLength worth into data,
 	// set recvBuffer to the rest.
-	chunkLength := binary.LittleEndian.Uint32(frame) // read the first four bytes
+	var chunkLength = binary.LittleEndian.Uint32(frame) // read the first four bytes
 	if chunkLength > dataMaxSize {
 		return 0, errors.New("chunkLength is greater than dataMaxSize")
 	}
-	chunk := frame[dataLenSize : dataLenSize+chunkLength]
+	var chunk = frame[dataLenSize : dataLenSize+chunkLength]
 	n = copy(data, chunk)
 	if n < len(chunk) {
 		sc.recvBuffer = make([]byte, len(chunk)-n)
@@ -289,7 +280,6 @@ func (sc *SecretConnection) SetDeadline(t time.Time) error { return sc.conn.(net
 func (sc *SecretConnection) SetReadDeadline(t time.Time) error {
 	return sc.conn.(net.Conn).SetReadDeadline(t)
 }
-
 func (sc *SecretConnection) SetWriteDeadline(t time.Time) error {
 	return sc.conn.(net.Conn).SetWriteDeadline(t)
 }
@@ -307,9 +297,10 @@ func genEphKeys() (ephPub, ephPriv *[32]byte) {
 }
 
 func shareEphPubKey(conn io.ReadWriter, locEphPub *[32]byte) (remEphPub *[32]byte, err error) {
+
 	// Send our pubkey and receive theirs in tandem.
-	trs, _ := async.Parallel(
-		func(_ int) (val any, abort bool, err error) {
+	var trs, _ = async.Parallel(
+		func(_ int) (val interface{}, abort bool, err error) {
 			lc := *locEphPub
 			_, err = protoio.NewDelimitedWriter(conn).WriteMsg(&gogotypes.BytesValue{Value: lc[:]})
 			if err != nil {
@@ -317,7 +308,7 @@ func shareEphPubKey(conn io.ReadWriter, locEphPub *[32]byte) (remEphPub *[32]byt
 			}
 			return nil, false, nil
 		},
-		func(_ int) (val any, abort bool, err error) {
+		func(_ int) (val interface{}, abort bool, err error) {
 			var bytes gogotypes.BytesValue
 			_, err = protoio.NewDelimitedReader(conn, 1024*1024).ReadMsg(&bytes)
 			if err != nil {
@@ -337,7 +328,7 @@ func shareEphPubKey(conn io.ReadWriter, locEphPub *[32]byte) (remEphPub *[32]byt
 	}
 
 	// Otherwise:
-	_remEphPub := trs.FirstValue().([32]byte)
+	var _remEphPub = trs.FirstValue().([32]byte)
 	return &_remEphPub, nil
 }
 
@@ -409,9 +400,10 @@ type authSigMessage struct {
 }
 
 func shareAuthSignature(sc io.ReadWriter, pubKey crypto.PubKey, signature []byte) (recvMsg authSigMessage, err error) {
+
 	// Send our info and receive theirs in tandem.
-	trs, _ := async.Parallel(
-		func(_ int) (val any, abort bool, err error) {
+	var trs, _ = async.Parallel(
+		func(_ int) (val interface{}, abort bool, err error) {
 			pbpk, err := cryptoenc.PubKeyToProto(pubKey)
 			if err != nil {
 				return nil, true, err
@@ -422,7 +414,7 @@ func shareAuthSignature(sc io.ReadWriter, pubKey crypto.PubKey, signature []byte
 			}
 			return nil, false, nil
 		},
-		func(_ int) (val any, abort bool, err error) {
+		func(_ int) (val interface{}, abort bool, err error) {
 			var pba tmp2p.AuthSigMessage
 			_, err = protoio.NewDelimitedReader(sc, 1024*1024).ReadMsg(&pba)
 			if err != nil {
@@ -448,7 +440,7 @@ func shareAuthSignature(sc io.ReadWriter, pubKey crypto.PubKey, signature []byte
 		return recvMsg, err
 	}
 
-	_recvMsg := trs.FirstValue().(authSigMessage)
+	var _recvMsg = trs.FirstValue().(authSigMessage)
 	return _recvMsg, nil
 }
 
@@ -461,7 +453,7 @@ func shareAuthSignature(sc io.ReadWriter, pubKey crypto.PubKey, signature []byte
 func incrNonce(nonce *[aeadNonceSize]byte) {
 	counter := binary.LittleEndian.Uint64(nonce[4:])
 	if counter == math.MaxUint64 {
-		// Terminates the session and makes sure the nonce would not be reused.
+		// Terminates the session and makes sure the nonce would not re-used.
 		// See https://github.com/tendermint/tendermint/issues/3531
 		panic("can't increase nonce without overflow")
 	}

@@ -19,7 +19,7 @@ import (
 
 var waitForEventTimeout = 8 * time.Second
 
-// MakeTxKV returns a text transaction, along with expected key, value pair
+// MakeTxKV returns a text transaction, allong with expected key, value pair
 func MakeTxKV() ([]byte, []byte, []byte) {
 	k := []byte(cmtrand.Str(8))
 	v := []byte(cmtrand.Str(8))
@@ -28,6 +28,7 @@ func MakeTxKV() ([]byte, []byte, []byte) {
 
 func TestHeaderEvents(t *testing.T) {
 	for i, c := range GetClients() {
+		i, c := i, c
 		t.Run(reflect.TypeOf(c).String(), func(t *testing.T) {
 			// start for this test it if it wasn't already running
 			if !c.IsRunning() {
@@ -54,8 +55,9 @@ func TestHeaderEvents(t *testing.T) {
 // subscribe to new blocks and make sure height increments by 1
 func TestBlockEvents(t *testing.T) {
 	for _, c := range GetClients() {
-
+		c := c
 		t.Run(reflect.TypeOf(c).String(), func(t *testing.T) {
+
 			// start for this test it if it wasn't already running
 			if !c.IsRunning() {
 				// if so, then we start it, listen, and stop it.
@@ -87,10 +89,10 @@ func TestBlockEvents(t *testing.T) {
 				block := blockEvent.Block
 
 				if firstBlockHeight == 0 {
-					firstBlockHeight = block.Height
+					firstBlockHeight = block.Header.Height
 				}
 
-				require.Equal(t, firstBlockHeight+i, block.Height)
+				require.Equal(t, firstBlockHeight+i, block.Header.Height)
 			}
 		})
 	}
@@ -101,8 +103,9 @@ func TestTxEventsSentWithBroadcastTxSync(t *testing.T)  { testTxEventsSent(t, "s
 
 func testTxEventsSent(t *testing.T, broadcastMethod string) {
 	for _, c := range GetClients() {
-
+		c := c
 		t.Run(reflect.TypeOf(c).String(), func(t *testing.T) {
+
 			// start for this test it if it wasn't already running
 			if !c.IsRunning() {
 				// if so, then we start it, listen, and stop it.

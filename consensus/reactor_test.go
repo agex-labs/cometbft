@@ -26,7 +26,6 @@ import (
 	"github.com/cometbft/cometbft/libs/bytes"
 	"github.com/cometbft/cometbft/libs/json"
 	"github.com/cometbft/cometbft/libs/log"
-	cmtrand "github.com/cometbft/cometbft/libs/rand"
 	cmtsync "github.com/cometbft/cometbft/libs/sync"
 	mempl "github.com/cometbft/cometbft/mempool"
 	"github.com/cometbft/cometbft/p2p"
@@ -38,7 +37,6 @@ import (
 	statemocks "github.com/cometbft/cometbft/state/mocks"
 	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 )
 
 //----------------------------------------------
@@ -352,7 +350,8 @@ func TestSwitchToConsensusVoteExtensions(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ctx := t.Context()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			cs, vs := randState(1)
 			validator := vs[0]
@@ -428,7 +427,7 @@ func TestReactorRecordsVotesAndBlockParts(t *testing.T) {
 	})
 
 	// Get peer
-	peer := reactors[1].Switch.Peers().Copy()[0]
+	peer := reactors[1].Switch.Peers().List()[0]
 	// Get peer state
 	ps := peer.Get(types.PeerStateKey).(*PeerState)
 
@@ -701,7 +700,7 @@ func waitForAndValidateBlockWithTx(
 			// check that txs match the txs we're waiting for.
 			// note they could be spread over multiple blocks,
 			// but they should be in order.
-			for _, tx := range newBlock.Txs {
+			for _, tx := range newBlock.Data.Txs {
 				assert.EqualValues(t, txs[ntxs], tx)
 				ntxs++
 			}
@@ -775,7 +774,7 @@ func timeoutWaitGroup(n int, f func(int)) {
 		close(done)
 	}()
 
-	// we're running many nodes in-process, possibly in a virtual machine,
+	// we're running many nodes in-process, possibly in in a virtual machine,
 	// and spewing debug messages - making a block could take a while,
 	timeout := time.Second * 20
 
@@ -790,7 +789,7 @@ func timeoutWaitGroup(n int, f func(int)) {
 // Ensure basic validation of structs is functioning
 
 func TestNewRoundStepMessageValidateBasic(t *testing.T) {
-	testCases := []struct {
+	testCases := []struct { //nolint: maligned
 		expectErr              bool
 		messageRound           int32
 		messageLastCommitRound int32
@@ -808,6 +807,7 @@ func TestNewRoundStepMessageValidateBasic(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			message := NewRoundStepMessage{
 				Height:          tc.messageHeight,
@@ -828,7 +828,7 @@ func TestNewRoundStepMessageValidateBasic(t *testing.T) {
 
 func TestNewRoundStepMessageValidateHeight(t *testing.T) {
 	initialHeight := int64(10)
-	testCases := []struct {
+	testCases := []struct { //nolint: maligned
 		expectErr              bool
 		messageLastCommitRound int32
 		messageHeight          int64
@@ -842,6 +842,7 @@ func TestNewRoundStepMessageValidateHeight(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			message := NewRoundStepMessage{
 				Height:          tc.messageHeight,
@@ -866,8 +867,8 @@ func TestNewValidBlockMessageValidateBasic(t *testing.T) {
 		expErr     string
 	}{
 		{func(msg *NewValidBlockMessage) {}, ""},
-		{func(msg *NewValidBlockMessage) { msg.Height = -1 }, cmterrors.ErrNegativeField{Field: "Height"}.Error()},
-		{func(msg *NewValidBlockMessage) { msg.Round = -1 }, cmterrors.ErrNegativeField{Field: "Round"}.Error()},
+		{func(msg *NewValidBlockMessage) { msg.Height = -1 }, "negative Height"},
+		{func(msg *NewValidBlockMessage) { msg.Round = -1 }, "negative Round"},
 		{
 			func(msg *NewValidBlockMessage) { msg.BlockPartSetHeader.Total = 2 },
 			"blockParts bit array size 1 not equal to BlockPartSetHeader.Total 2",
@@ -877,23 +878,16 @@ func TestNewValidBlockMessageValidateBasic(t *testing.T) {
 				msg.BlockPartSetHeader.Total = 0
 				msg.BlockParts = bits.NewBitArray(0)
 			},
-			cmterrors.ErrRequiredField{Field: "blockParts"}.Error(),
+			"empty blockParts",
 		},
 		{
 			func(msg *NewValidBlockMessage) { msg.BlockParts = bits.NewBitArray(int(types.MaxBlockPartsCount) + 1) },
 			"blockParts bit array size 1602 not equal to BlockPartSetHeader.Total 1",
 		},
-		{
-			func(msg *NewValidBlockMessage) { msg.BlockParts.Elems = nil },
-			"wrong BlockParts",
-		},
-		{
-			func(msg *NewValidBlockMessage) { msg.BlockParts.Bits = 500 },
-			"wrong BlockParts",
-		},
 	}
 
 	for i, tc := range testCases {
+		tc := tc
 		t.Run(fmt.Sprintf("#%d", i), func(t *testing.T) {
 			msg := &NewValidBlockMessage{
 				Height: 1,
@@ -919,24 +913,17 @@ func TestProposalPOLMessageValidateBasic(t *testing.T) {
 		expErr     string
 	}{
 		{func(msg *ProposalPOLMessage) {}, ""},
-		{func(msg *ProposalPOLMessage) { msg.Height = -1 }, cmterrors.ErrNegativeField{Field: "Height"}.Error()},
-		{func(msg *ProposalPOLMessage) { msg.ProposalPOLRound = -1 }, cmterrors.ErrNegativeField{Field: "ProposalPOLRound"}.Error()},
-		{func(msg *ProposalPOLMessage) { msg.ProposalPOL = bits.NewBitArray(0) }, cmterrors.ErrRequiredField{Field: "ProposalPOL"}.Error()},
+		{func(msg *ProposalPOLMessage) { msg.Height = -1 }, "negative Height"},
+		{func(msg *ProposalPOLMessage) { msg.ProposalPOLRound = -1 }, "negative ProposalPOLRound"},
+		{func(msg *ProposalPOLMessage) { msg.ProposalPOL = bits.NewBitArray(0) }, "empty ProposalPOL bit array"},
 		{
 			func(msg *ProposalPOLMessage) { msg.ProposalPOL = bits.NewBitArray(types.MaxVotesCount + 1) },
 			"proposalPOL bit array is too big: 10001, max: 10000",
 		},
-		{
-			func(msg *ProposalPOLMessage) { msg.ProposalPOL.Elems = nil },
-			"wrong ProposalPOL",
-		},
-		{
-			func(msg *ProposalPOLMessage) { msg.ProposalPOL.Bits = 500 },
-			"wrong ProposalPOL",
-		},
 	}
 
 	for i, tc := range testCases {
+		tc := tc
 		t.Run(fmt.Sprintf("#%d", i), func(t *testing.T) {
 			msg := &ProposalPOLMessage{
 				Height:           1,
@@ -969,6 +956,7 @@ func TestBlockPartMessageValidateBasic(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			message := BlockPartMessage{
 				Height: tc.messageHeight,
@@ -992,7 +980,7 @@ func TestHasVoteMessageValidateBasic(t *testing.T) {
 		invalidSignedMsgType cmtproto.SignedMsgType = 0x03
 	)
 
-	testCases := []struct {
+	testCases := []struct { //nolint: maligned
 		expectErr     bool
 		messageRound  int32
 		messageIndex  int32
@@ -1008,6 +996,7 @@ func TestHasVoteMessageValidateBasic(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			message := HasVoteMessage{
 				Height: tc.messageHeight,
@@ -1036,7 +1025,7 @@ func TestVoteSetMaj23MessageValidateBasic(t *testing.T) {
 		},
 	}
 
-	testCases := []struct {
+	testCases := []struct { //nolint: maligned
 		expectErr      bool
 		messageRound   int32
 		messageHeight  int64
@@ -1052,6 +1041,7 @@ func TestVoteSetMaj23MessageValidateBasic(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			message := VoteSetMaj23Message{
 				Height:  tc.messageHeight,
@@ -1071,8 +1061,8 @@ func TestVoteSetBitsMessageValidateBasic(t *testing.T) {
 		expErr     string
 	}{
 		{func(msg *VoteSetBitsMessage) {}, ""},
-		{func(msg *VoteSetBitsMessage) { msg.Height = -1 }, cmterrors.ErrNegativeField{Field: "Height"}.Error()},
-		{func(msg *VoteSetBitsMessage) { msg.Type = 0x03 }, cmterrors.ErrInvalidField{Field: "Type"}.Error()},
+		{func(msg *VoteSetBitsMessage) { msg.Height = -1 }, "negative Height"},
+		{func(msg *VoteSetBitsMessage) { msg.Type = 0x03 }, "invalid Type"},
 		{func(msg *VoteSetBitsMessage) {
 			msg.BlockID = types.BlockID{
 				Hash: bytes.HexBytes{},
@@ -1086,17 +1076,10 @@ func TestVoteSetBitsMessageValidateBasic(t *testing.T) {
 			func(msg *VoteSetBitsMessage) { msg.Votes = bits.NewBitArray(types.MaxVotesCount + 1) },
 			"votes bit array is too big: 10001, max: 10000",
 		},
-		{
-			func(msg *VoteSetBitsMessage) { msg.Votes.Elems = nil },
-			"wrong Votes",
-		},
-		{
-			func(msg *VoteSetBitsMessage) { msg.Votes.Bits = 500 },
-			"wrong Votes",
-		},
 	}
 
 	for i, tc := range testCases {
+		tc := tc
 		t.Run(fmt.Sprintf("#%d", i), func(t *testing.T) {
 			msg := &VoteSetBitsMessage{
 				Height:  1,
@@ -1143,165 +1126,3 @@ func TestMarshalJSONPeerState(t *testing.T) {
 			"block_parts":"0"}
 		}`, string(data))
 }
-
-func TestVoteMessageValidateBasic(t *testing.T) {
-	_, vss := randState(2)
-
-	randBytes := cmtrand.Bytes(tmhash.Size)
-	blockID := types.BlockID{
-		Hash: randBytes,
-		PartSetHeader: types.PartSetHeader{
-			Total: 1,
-			Hash:  randBytes,
-		},
-	}
-	vote := signVote(vss[1], cmtproto.PrecommitType, randBytes, blockID.PartSetHeader, true)
-
-	testCases := []struct {
-		malleateFn func(*VoteMessage)
-		expErr     string
-	}{
-		{func(_ *VoteMessage) {}, ""},
-		{func(msg *VoteMessage) { msg.Vote.ValidatorIndex = -1 }, "negative ValidatorIndex"},
-		// INVALID, but passes ValidateBasic, since the method does not know the number of active validators
-		{func(msg *VoteMessage) { msg.Vote.ValidatorIndex = 1000 }, ""},
-	}
-
-	for i, tc := range testCases {
-		t.Run(fmt.Sprintf("#%d", i), func(t *testing.T) {
-			msg := &VoteMessage{vote}
-
-			tc.malleateFn(msg)
-			err := msg.ValidateBasic()
-			if tc.expErr != "" && assert.Error(t, err) { //nolint:testifylint // require.Error doesn't work with the conditional here
-				assert.Contains(t, err.Error(), tc.expErr)
-			}
-		})
-	}
-}
-
-// TestReactorConsensusParamsUpdate tests that when consensus params are updated
-// after FinalizeBlock, the consensus reactor receives the update event and
-// updates its internal copy of consensus params.
-func TestReactorConsensusParamsUpdate(t *testing.T) {
-	N := 4
-
-	// Track which block heights should trigger consensus params updates
-	updateAtHeight := int64(5)
-	newMaxBytes := int64(5000000)
-	newMaxGas := int64(50000000)
-
-	// Create an app factory that wraps kvstore and returns consensus params updates
-	appFunc := func() abci.Application {
-		kvApp := kvstore.NewInMemoryApplication()
-		return &consensusParamsUpdatingApp{
-			Application:    kvApp,
-			updateAtHeight: updateAtHeight,
-			newMaxBytes:    newMaxBytes,
-			newMaxGas:      newMaxGas,
-			t:              t,
-		}
-	}
-
-	css, cleanup := randConsensusNet(
-		t,
-		N,
-		"consensus_reactor_consensus_params_update_test",
-		newMockTickerFunc(true),
-		appFunc,
-	)
-	defer cleanup()
-
-	reactors, blocksSubs, eventBuses := startConsensusNet(t, css, N)
-	defer stopConsensusNet(log.TestingLogger(), reactors, eventBuses)
-
-	// Get initial consensus params from the reactor
-	initialParams := reactors[0].consensusParams.Load()
-	t.Logf("Initial params: MaxBytes=%d, MaxGas=%d", initialParams.Block.MaxBytes, initialParams.Block.MaxGas)
-
-	// Wait for block 1
-	timeoutWaitGroup(N, func(j int) {
-		<-blocksSubs[j].Out()
-	})
-
-	// Block notification happens slightly before updating consensus params,
-	// sleep to let the event fire
-	time.Sleep(10 * time.Millisecond)
-
-	// Verify initial params haven't changed yet
-	paramsAfterBlock1 := reactors[0].consensusParams.Load()
-	assert.Equal(t, *initialParams, *paramsAfterBlock1, "params should not have changed after block 1")
-
-	// Wait until block where we will update consensus params
-	timeoutWaitGroup(N, func(j int) {
-		for {
-			msg := <-blocksSubs[j].Out()
-			event := msg.Data().(types.EventDataNewBlock)
-			if event.Block.Height == updateAtHeight {
-				break
-			}
-		}
-	})
-
-	// Block notification happens slightly before updating consensus params,
-	// sleep to let the event fire
-	time.Sleep(10 * time.Millisecond)
-
-	// Verify that all reactors received and updated their internal consensus params
-	for i := range N {
-		reactorParams := reactors[i].consensusParams.Load()
-
-		assert.Equal(t, newMaxBytes, reactorParams.Block.MaxBytes, "reactor %d should have updated consensus params MaxBytes", i)
-		assert.Equal(t, newMaxGas, reactorParams.Block.MaxGas, "reactor %d should have updated consensus params MaxGas", i)
-		assert.NotEqual(t, initialParams.Block.MaxBytes, reactorParams.Block.MaxBytes, "reactor %d consensus params should have changed", i)
-	}
-
-	// Wait for a new block to ensure updates persist
-	timeoutWaitGroup(N, func(j int) {
-		<-blocksSubs[j].Out()
-	})
-
-	// Block notification happens slightly before updating consensus params,
-	// sleep to let the event fire
-	time.Sleep(10 * time.Millisecond)
-
-	// Verify params are still updated after subsequent blocks
-	finalParams := reactors[0].consensusParams.Load()
-	assert.Equal(t, newMaxBytes, finalParams.Block.MaxBytes, "reactor should maintain updated consensus params after block 4")
-}
-
-// consensusParamsUpdatingApp wraps an ABCI application and returns consensus params
-// updates at a specific height to test the reactor's handling of param updates.
-type consensusParamsUpdatingApp struct {
-	abci.Application
-	updateAtHeight int64
-	newMaxBytes    int64
-	newMaxGas      int64
-	t              *testing.T
-}
-
-func (app *consensusParamsUpdatingApp) FinalizeBlock(
-	ctx context.Context,
-	req *abci.RequestFinalizeBlock,
-) (*abci.ResponseFinalizeBlock, error) {
-	// Call the underlying app's FinalizeBlock
-	resp, err := app.Application.FinalizeBlock(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-
-	// If we're at the target height, add consensus params updates
-	if req.Height == app.updateAtHeight {
-		resp.ConsensusParamUpdates = &cmtproto.ConsensusParams{
-			Block: &cmtproto.BlockParams{
-				MaxBytes: app.newMaxBytes,
-				MaxGas:   app.newMaxGas,
-			},
-		}
-		app.t.Log("returning updating consensus params", "request", req.Height, "update app height", app.updateAtHeight)
-	}
-
-	return resp, nil
-}
-
-//

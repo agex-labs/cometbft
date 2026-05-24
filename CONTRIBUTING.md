@@ -25,14 +25,14 @@ heartfelt emoji.
 
 If the issue would benefit from thorough discussion, maintainers may request
 that you create a [Request For
-Comment](https://github.com/cometbft/cometbft/tree/main/docs/references/rfc) in the
+Comment](https://github.com/cometbft/cometbft/tree/main/docs/rfc) in the
 CometBFT repo. Discussion at the RFC stage will build collective
 understanding of the dimensions of the problems and help structure conversations
 around trade-offs.
 
 When the problem is well understood but the solution leads to large structural
 changes to the code base, these changes should be proposed in the form of an
-[Architectural Decision Record (ADR)](./docs/references/architecture/). The ADR will help
+[Architectural Decision Record (ADR)](./docs/architecture/). The ADR will help
 build consensus on an overall strategy to ensure the code base maintains
 coherence in the larger context. If you are not comfortable with writing an ADR,
 you can open a less-formal issue and the maintainers will help you turn it into
@@ -148,11 +148,20 @@ If you are a VS Code user, you may want to add the following to your `.vscode/se
 
 ## Changelog
 
-Every PR with types `fix`, `feat`, `deps`, and `refactor` should include an entry in `CHANGELOG.md`. Commits on the
-`main` branch should be placed under `UNRELEASED` within the correct category.
-The categories include `DEPENDENCIES`, `IMPROVEMENTS`, `FEATURES`, `BUG-FIXES`, `STATE-BREAKING`, `API-BREAKING`.
+To manage and generate our changelog, we currently use [unclog](https://github.com/informalsystems/unclog).
 
-For examples, see the [CHANGELOG.md](CHANGELOG.md) file.
+Every fix, improvement, feature, or breaking change should be made in a
+pull-request that includes a file
+`.changelog/unreleased/${category}/${issue-or-pr-number}-${description}.md`,
+where:
+- `category` is one of `improvements`, `breaking-changes`, `bug-fixes`,
+  `features` and if multiple apply, create multiple files;
+- `description` is a short (4 to 6 word), hyphen separated description of the
+  fix, starting the component changed; and,
+- `issue or PR number` is the CometBFT issue number, if one exists, or the PR
+  number, otherwise.
+
+For examples, see the [.changelog](.changelog) folder.
 
 A feature can also be worked on a feature branch, if its size and/or risk
 justifies it (see [below](#branching-model-and-release)).

@@ -62,7 +62,7 @@ func TestReactorInvalidPrecommit(t *testing.T) {
 	}
 }
 
-func invalidDoPrevoteFunc(t *testing.T, cs *State, sw p2p.Switcher, pv types.PrivValidator) {
+func invalidDoPrevoteFunc(t *testing.T, cs *State, sw *p2p.Switch, pv types.PrivValidator) {
 	// routine to:
 	// - precommit for a random block
 	// - send precommit to all peers
@@ -101,7 +101,7 @@ func invalidDoPrevoteFunc(t *testing.T, cs *State, sw p2p.Switcher, pv types.Pri
 		precommit.ExtensionSignature = p.ExtensionSignature
 		cs.privValidator = nil // disable priv val so we don't do normal votes
 
-		peers := sw.Peers().Copy()
+		peers := sw.Peers().List()
 		for _, peer := range peers {
 			cs.Logger.Info("Sending bad vote", "block", blockHash, "peer", peer)
 			peer.Send(p2p.Envelope{

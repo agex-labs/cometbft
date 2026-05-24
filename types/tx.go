@@ -90,7 +90,6 @@ func (txs Txs) hashList() [][]byte {
 
 // Txs is a slice of transactions. Sorting a Txs value orders the transactions
 // lexicographically.
-
 func (txs Txs) Len() int      { return len(txs) }
 func (txs Txs) Swap(i, j int) { txs[i], txs[j] = txs[j], txs[i] }
 func (txs Txs) Less(i, j int) bool {
@@ -157,6 +156,7 @@ func (tp TxProof) Validate(dataHash []byte) error {
 }
 
 func (tp TxProof) ToProto() cmtproto.TxProof {
+
 	pbProof := tp.Proof.ToProto()
 
 	pbtp := cmtproto.TxProof{
@@ -167,8 +167,8 @@ func (tp TxProof) ToProto() cmtproto.TxProof {
 
 	return pbtp
 }
-
 func TxProofFromProto(pb cmtproto.TxProof) (TxProof, error) {
+
 	pbProof, err := merkle.ProofFromProto(pb.Proof)
 	if err != nil {
 		return TxProof{}, err

@@ -17,7 +17,7 @@ import (
 
 	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
-	"github.com/cometbft/cometbft/lp2p"
+	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/privval"
 	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
@@ -39,7 +39,7 @@ const (
 
 // Setup sets up the testnet configuration.
 func Setup(testnet *e2e.Testnet, infp infra.Provider) error {
-	logger.Info("Generating testnet files", "dir", testnet.Dir)
+	logger.Info("setup", "msg", log.NewLazySprintf("Generating testnet files in %q", testnet.Dir))
 
 	if err := os.MkdirAll(testnet.Dir, os.ModePerm); err != nil {
 		return err
@@ -137,10 +137,6 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 	genesis.ConsensusParams.Version.App = 1
 	genesis.ConsensusParams.Evidence.MaxAgeNumBlocks = e2e.EvidenceAgeHeight
 	genesis.ConsensusParams.Evidence.MaxAgeDuration = e2e.EvidenceAgeTime
-	genesis.ConsensusParams.Validator.PubKeyTypes = []string{testnet.KeyType}
-	if testnet.BlockMaxBytes != 0 {
-		genesis.ConsensusParams.Block.MaxBytes = testnet.BlockMaxBytes
-	}
 	if testnet.VoteExtensionsUpdateHeight == -1 {
 		genesis.ConsensusParams.ABCI.VoteExtensionsEnableHeight = testnet.VoteExtensionsEnableHeight
 	}
@@ -179,18 +175,8 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 	cfg.DBBackend = node.Database
 	cfg.StateSync.DiscoveryTime = 5 * time.Second
 	cfg.BlockSync.Version = node.BlockSyncVersion
-	cfg.BlockSync.AdaptiveSync = node.BlockSyncAdaptiveSync
 	cfg.Mempool.ExperimentalMaxGossipConnectionsToNonPersistentPeers = int(node.Testnet.ExperimentalMaxGossipConnectionsToNonPersistentPeers)
 	cfg.Mempool.ExperimentalMaxGossipConnectionsToPersistentPeers = int(node.Testnet.ExperimentalMaxGossipConnectionsToPersistentPeers)
-
-	switch node.MempoolType {
-	case config.MempoolTypeFlood, config.MempoolTypeApp, config.MempoolTypeNop:
-		cfg.Mempool.Type = node.MempoolType
-	case "":
-		cfg.Mempool.Type = config.MempoolTypeFlood
-	default:
-		return nil, fmt.Errorf("unexpected mempool type %q", node.MempoolType)
-	}
 
 	switch node.ABCIProtocol {
 	case e2e.ProtocolUNIX:
@@ -258,36 +244,12 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 		}
 		cfg.P2P.Seeds += seed.AddressP2P(true)
 	}
-
 	cfg.P2P.PersistentPeers = ""
 	for _, peer := range node.PersistentPeers {
 		if len(cfg.P2P.PersistentPeers) > 0 {
 			cfg.P2P.PersistentPeers += ","
 		}
 		cfg.P2P.PersistentPeers += peer.AddressP2P(true)
-	}
-
-	if node.UseLibp2p {
-		logger.Info("Using go-libp2p!", "node", node.Name)
-
-		// lib-p2p and PEX are mutually exclusive
-		cfg.P2P.PexReactor = false
-		cfg.P2P.LibP2PConfig.Enabled = true
-
-		bootstrapPeers, err := MakeLibp2pAddressBook(node)
-		if err != nil {
-			return nil, fmt.Errorf("failed to make libp2p address book: %w", err)
-		}
-
-		cfg.P2P.LibP2PConfig.BootstrapPeers = bootstrapPeers
-	}
-
-	if node.Testnet.LogLevel != "" {
-		cfg.LogLevel = node.Testnet.LogLevel
-	}
-
-	if node.Testnet.LogFormat != "" {
-		cfg.LogFormat = node.Testnet.LogFormat
 	}
 
 	if node.Prometheus {
@@ -299,7 +261,7 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 
 // MakeAppConfig generates an ABCI application config for a node.
 func MakeAppConfig(node *e2e.Node) ([]byte, error) {
-	cfg := map[string]any{
+	cfg := map[string]interface{}{
 		"chain_id":                      node.Testnet.Name,
 		"dir":                           "data/app",
 		"listen":                        AppAddressUNIX,
@@ -316,10 +278,7 @@ func MakeAppConfig(node *e2e.Node) ([]byte, error) {
 		"finalize_block_delay":          node.Testnet.FinalizeBlockDelay,
 		"vote_extensions_enable_height": node.Testnet.VoteExtensionsEnableHeight,
 		"vote_extensions_update_height": node.Testnet.VoteExtensionsUpdateHeight,
-		"vote_extension_size":           node.Testnet.VoteExtensionSize,
-		"app_side_mempool":              node.MempoolType == config.MempoolTypeApp,
 	}
-
 	switch node.ABCIProtocol {
 	case e2e.ProtocolUNIX:
 		cfg["listen"] = AppAddressUNIX
@@ -370,49 +329,6 @@ func MakeAppConfig(node *e2e.Node) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// MakeLibp2pAddressBook creates libp2p address book for a node
-func MakeLibp2pAddressBook(node *e2e.Node) ([]config.LibP2PBootstrapPeer, error) {
-	var (
-		peers = []config.LibP2PBootstrapPeer{}
-		cache = make(map[string]struct{})
-	)
-
-	for _, peer := range append(node.Seeds, node.PersistentPeers...) {
-		// skip if already added
-		if _, ok := cache[peer.Name]; ok {
-			continue
-		}
-
-		peerID, err := lp2p.IDFromPrivateKey(peer.NodeKey)
-		if err != nil {
-			return nil, fmt.Errorf("peer id for node %q: %w", peer.Name, err)
-		}
-
-		// todo: come up with a generic way of determining the host:port to make it work
-		// with all configurations
-		const (
-			localhost = "127.0.0.1"
-			cometPort = 26656
-		)
-
-		// for docker networks, we need to use network-assigned address (e.g. 10.186.73.5)
-		ip := peer.ExternalIP.String()
-		if ip == localhost && node.InternalIP.String() != localhost {
-			ip = peer.InternalIP.String()
-		}
-
-		peers = append(peers, config.LibP2PBootstrapPeer{
-			Host:       fmt.Sprintf("%s:%d", ip, cometPort),
-			ID:         peerID.String(),
-			Persistent: isPersistent(node, peer),
-		})
-
-		cache[peer.Name] = struct{}{}
-	}
-
-	return peers, nil
-}
-
 // UpdateConfigStateSync updates the state sync config for a node.
 func UpdateConfigStateSync(node *e2e.Node, height int64, hash []byte) error {
 	cfgPath := filepath.Join(node.Testnet.Dir, node.Name, "config", "config.toml")
@@ -426,15 +342,4 @@ func UpdateConfigStateSync(node *e2e.Node, height int64, hash []byte) error {
 	bz = regexp.MustCompile(`(?m)^trust_height =.*`).ReplaceAll(bz, []byte(fmt.Sprintf(`trust_height = %v`, height)))
 	bz = regexp.MustCompile(`(?m)^trust_hash =.*`).ReplaceAll(bz, []byte(fmt.Sprintf(`trust_hash = "%X"`, hash)))
 	return os.WriteFile(cfgPath, bz, 0o644) //nolint:gosec
-}
-
-func isPersistent(host, peer *e2e.Node) bool {
-	for _, pp := range host.PersistentPeers {
-		if pp.Name == peer.Name {
-			return true
-		}
-	}
-
-	return false
-
 }

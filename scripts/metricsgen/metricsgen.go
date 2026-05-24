@@ -120,7 +120,7 @@ type HistogramOpts struct {
 	BucketSizes string
 }
 
-// TemplateData is all data required for rendering a metric file template.
+// TemplateData is all of the data required for rendering a metric file template.
 type TemplateData struct {
 	Package       string
 	ParsedMetrics []ParsedMetricField
@@ -153,9 +153,9 @@ func ignoreTestFiles(f fs.FileInfo) bool {
 // ParseMetricsDir parses the dir and scans for a struct matching structName,
 // ignoring all test files. ParseMetricsDir iterates the fields of the metrics
 // struct and builds a TemplateData using the data obtained from the abstract syntax tree.
-func ParseMetricsDir(dir, structName string) (TemplateData, error) {
+func ParseMetricsDir(dir string, structName string) (TemplateData, error) {
 	fs := token.NewFileSet()
-	d, err := parser.ParseDir(fs, dir, ignoreTestFiles, parser.ParseComments) //nolint:staticcheck // TODO refactor to new method
+	d, err := parser.ParseDir(fs, dir, ignoreTestFiles, parser.ParseComments)
 	if err != nil {
 		return TemplateData{}, err
 	}
@@ -163,14 +163,14 @@ func ParseMetricsDir(dir, structName string) (TemplateData, error) {
 		return TemplateData{}, fmt.Errorf("multiple packages found in %s", dir)
 	}
 	if len(d) == 0 {
-		return TemplateData{}, fmt.Errorf("no go packages found in %s", dir)
+		return TemplateData{}, fmt.Errorf("no go pacakges found in %s", dir)
 	}
 
 	// Grab the package name.
-	var (
-		pkgName string
-		pkg     *ast.Package //nolint:staticcheck // TODO migrate later
-	)
+	var pkgName string
+	var pkg *ast.Package
+	// TODO(thane): Figure out a more readable way of implementing this.
+	//nolint:revive
 	for pkgName, pkg = range d {
 	}
 	td := TemplateData{
@@ -271,7 +271,7 @@ func extractHelpMessage(cg *ast.CommentGroup) string {
 	if cg == nil {
 		return ""
 	}
-	var help []string
+	var help []string //nolint: prealloc
 	for _, c := range cg.List {
 		mt := strings.TrimPrefix(c.Text, "//metrics:")
 		if mt != c.Text {

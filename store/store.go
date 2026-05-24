@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 	"github.com/cosmos/gogoproto/proto"
-	lru "github.com/hashicorp/golang-lru/v2"
 
 	dbm "github.com/cometbft/cometbft-db"
 
@@ -57,46 +55,23 @@ type BlockStore struct {
 	mtx    cmtsync.RWMutex
 	base   int64
 	height int64
-
-	seenCommitCache          *lru.Cache[int64, *types.Commit]
-	blockCommitCache         *lru.Cache[int64, *types.Commit]
-	blockExtendedCommitCache *lru.Cache[int64, *types.ExtendedCommit]
 }
 
 // NewBlockStore returns a new BlockStore with the given DB,
 // initialized to the last height that was committed to the DB.
 func NewBlockStore(db dbm.DB) *BlockStore {
 	bs := LoadBlockStoreState(db)
-	bStore := &BlockStore{
+	return &BlockStore{
 		base:   bs.Base,
 		height: bs.Height,
 		db:     db,
-	}
-	bStore.addCaches()
-	return bStore
-}
-
-func (bs *BlockStore) addCaches() {
-	var err error
-	// err can only occur if the argument is non-positive, so is impossible in context.
-	bs.blockCommitCache, err = lru.New[int64, *types.Commit](100)
-	if err != nil {
-		panic(err)
-	}
-	bs.blockExtendedCommitCache, err = lru.New[int64, *types.ExtendedCommit](100)
-	if err != nil {
-		panic(err)
-	}
-	bs.seenCommitCache, err = lru.New[int64, *types.Commit](100)
-	if err != nil {
-		panic(err)
 	}
 }
 
 func (bs *BlockStore) IsEmpty() bool {
 	bs.mtx.RLock()
 	defer bs.mtx.RUnlock()
-	return bs.base == 0 && bs.height == 0
+	return bs.base == bs.height && bs.base == 0
 }
 
 // Base returns the first known contiguous block height, or 0 for empty block stores.
@@ -123,7 +98,7 @@ func (bs *BlockStore) Size() int64 {
 	return bs.height - bs.base + 1
 }
 
-// LoadBaseMeta atomically loads the base block meta, or returns nil if no base is found.
+// LoadBase atomically loads the base block meta, or returns nil if no base is found.
 func (bs *BlockStore) LoadBaseMeta() *types.BlockMeta {
 	bs.mtx.RLock()
 	defer bs.mtx.RUnlock()
@@ -161,7 +136,7 @@ func (bs *BlockStore) LoadBlock(height int64) *types.Block {
 
 	block, err := types.BlockFromProto(pbb)
 	if err != nil {
-		panic(cmterrors.ErrMsgFromProto{MessageName: "Block", Err: err})
+		panic(fmt.Errorf("error from proto block: %w", err))
 	}
 
 	return block
@@ -231,9 +206,9 @@ func (bs *BlockStore) LoadBlockMeta(height int64) *types.BlockMeta {
 		panic(fmt.Errorf("unmarshal to cmtproto.BlockMeta: %w", err))
 	}
 
-	blockMeta, err := types.BlockMetaFromTrustedProto(pbbm)
+	blockMeta, err := types.BlockMetaFromProto(pbbm)
 	if err != nil {
-		panic(cmterrors.ErrMsgFromProto{MessageName: "BlockMetadata", Err: err})
+		panic(fmt.Errorf("error from proto blockMeta: %w", err))
 	}
 
 	return blockMeta
@@ -263,10 +238,6 @@ func (bs *BlockStore) LoadBlockMetaByHash(hash []byte) *types.BlockMeta {
 // and it comes from the block.LastCommit for `height+1`.
 // If no commit is found for the given height, it returns nil.
 func (bs *BlockStore) LoadBlockCommit(height int64) *types.Commit {
-	comm, ok := bs.blockCommitCache.Get(height)
-	if ok {
-		return comm.Clone()
-	}
 	pbc := new(cmtproto.Commit)
 	bz, err := bs.db.Get(calcBlockCommitKey(height))
 	if err != nil {
@@ -281,20 +252,15 @@ func (bs *BlockStore) LoadBlockCommit(height int64) *types.Commit {
 	}
 	commit, err := types.CommitFromProto(pbc)
 	if err != nil {
-		panic(cmterrors.ErrMsgToProto{MessageName: "Commit", Err: err})
+		panic(fmt.Errorf("converting commit to proto: %w", err))
 	}
-	bs.blockCommitCache.Add(height, commit)
-	return commit.Clone()
+	return commit
 }
 
 // LoadExtendedCommit returns the ExtendedCommit for the given height.
 // The extended commit is not guaranteed to contain the same +2/3 precommits data
 // as the commit in the block.
 func (bs *BlockStore) LoadBlockExtendedCommit(height int64) *types.ExtendedCommit {
-	comm, ok := bs.blockExtendedCommitCache.Get(height)
-	if ok {
-		return comm.Clone()
-	}
 	pbec := new(cmtproto.ExtendedCommit)
 	bz, err := bs.db.Get(calcExtCommitKey(height))
 	if err != nil {
@@ -311,18 +277,13 @@ func (bs *BlockStore) LoadBlockExtendedCommit(height int64) *types.ExtendedCommi
 	if err != nil {
 		panic(fmt.Errorf("converting extended commit: %w", err))
 	}
-	bs.blockExtendedCommitCache.Add(height, extCommit)
-	return extCommit.Clone()
+	return extCommit
 }
 
 // LoadSeenCommit returns the locally seen Commit for the given height.
 // This is useful when we've seen a commit, but there has not yet been
 // a new block at `height + 1` that includes this commit in its block.LastCommit.
 func (bs *BlockStore) LoadSeenCommit(height int64) *types.Commit {
-	comm, ok := bs.seenCommitCache.Get(height)
-	if ok {
-		return comm.Clone()
-	}
 	pbc := new(cmtproto.Commit)
 	bz, err := bs.db.Get(calcSeenCommitKey(height))
 	if err != nil {
@@ -340,8 +301,7 @@ func (bs *BlockStore) LoadSeenCommit(height int64) *types.Commit {
 	if err != nil {
 		panic(fmt.Errorf("converting seen commit: %w", err))
 	}
-	bs.seenCommitCache.Add(height, commit)
-	return commit.Clone()
+	return commit
 }
 
 // PruneBlocks removes block up to (but not including) a height. It returns number of blocks pruned and the evidence retain height - the height at which data needed to prove evidence must not be removed.
@@ -365,7 +325,7 @@ func (bs *BlockStore) PruneBlocks(height int64, state sm.State) (uint64, int64, 
 	batch := bs.db.NewBatch()
 	defer batch.Close()
 	flush := func(batch dbm.Batch, base int64) error {
-		// We can't trust batches to be atomic, so update base first to make sure no one
+		// We can't trust batches to be atomic, so update base first to make sure noone
 		// tries to access missing blocks.
 		bs.mtx.Lock()
 		defer batch.Close()
@@ -389,7 +349,7 @@ func (bs *BlockStore) PruneBlocks(height int64, state sm.State) (uint64, int64, 
 			evidencePoint = h
 		}
 
-		// if height is beyond the evidence point we don't delete the header
+		// if height is beyond the evidence point we dont delete the header
 		if h < evidencePoint {
 			if err := batch.Delete(calcBlockMetaKey(h)); err != nil {
 				return 0, -1, err
@@ -398,7 +358,7 @@ func (bs *BlockStore) PruneBlocks(height int64, state sm.State) (uint64, int64, 
 		if err := batch.Delete(calcBlockHashKey(meta.BlockID.Hash)); err != nil {
 			return 0, -1, err
 		}
-		// if height is beyond the evidence point we don't delete the commit data
+		// if height is beyond the evidence point we dont delete the commit data
 		if h < evidencePoint {
 			if err := batch.Delete(calcBlockCommitKey(h)); err != nil {
 				return 0, -1, err
@@ -407,14 +367,6 @@ func (bs *BlockStore) PruneBlocks(height int64, state sm.State) (uint64, int64, 
 		if err := batch.Delete(calcSeenCommitKey(h)); err != nil {
 			return 0, -1, err
 		}
-
-		if h < evidencePoint {
-			if err := batch.Delete(calcExtCommitKey(h)); err != nil {
-				return 0, -1, err
-			}
-			bs.blockExtendedCommitCache.Remove(h)
-		}
-
 		for p := 0; p < int(meta.BlockID.PartSetHeader.Total); p++ {
 			if err := batch.Delete(calcBlockPartKey(h, p)); err != nil {
 				return 0, -1, err
@@ -518,8 +470,8 @@ func (bs *BlockStore) saveBlockToBatch(
 	block *types.Block,
 	blockParts *types.PartSet,
 	seenCommit *types.Commit,
-	batch dbm.Batch,
-) error {
+	batch dbm.Batch) error {
+
 	if block == nil {
 		panic("BlockStore can only save a non-nil block")
 	}
@@ -585,7 +537,7 @@ func (bs *BlockStore) saveBlockToBatch(
 func (bs *BlockStore) saveBlockPart(height int64, index int, part *types.Part, batch dbm.Batch, saveBlockPartsToBatch bool) {
 	pbp, err := part.ToProto()
 	if err != nil {
-		panic(cmterrors.ErrMsgToProto{MessageName: "Part", Err: err})
+		panic(fmt.Errorf("unable to make part into proto: %w", err))
 	}
 	partBytes := mustEncode(pbp)
 	if saveBlockPartsToBatch {
@@ -659,8 +611,7 @@ func calcBlockHashKey(hash []byte) []byte {
 var blockStoreKey = []byte("blockStore")
 
 // SaveBlockStoreState persists the blockStore state to the database.
-//
-// Deprecated: still present in this version for API compatibility
+// deprecated: still present in this version for API compatibility
 func SaveBlockStoreState(bsj *cmtstore.BlockStoreState, db dbm.DB) {
 	saveBlockStoreStateBatchInternal(bsj, db, nil)
 }

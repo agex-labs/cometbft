@@ -49,7 +49,7 @@ type Manifest struct {
 	Nodes map[string]*ManifestNode `toml:"node"`
 
 	// KeyType sets the curve that will be used by validators.
-	// Options are ed25519, secp256k1 and bls12381.
+	// Options are ed25519 & secp256k1
 	KeyType string `toml:"key_type"`
 
 	// Evidence indicates the amount of evidence that will be injected into the
@@ -83,21 +83,10 @@ type Manifest struct {
 	LoadTxSizeBytes   int `toml:"load_tx_size_bytes"`
 	LoadTxBatchSize   int `toml:"load_tx_batch_size"`
 	LoadTxConnections int `toml:"load_tx_connections"`
-	LoadMaxTxs        int `toml:"load_max_txs"`
-
-	// LogLevel specifies the log level to be set on all nodes.
-	LogLevel string `toml:"log_level"`
-
-	// LogFormat specifies the log format to be set on all nodes.
-	LogFormat string `toml:"log_format"`
 
 	// Enable or disable Prometheus metrics on all nodes.
 	// Defaults to false (disabled).
 	Prometheus bool `toml:"prometheus"`
-
-	// BlockMaxBytes specifies the maximum size in bytes of a block. This
-	// value will be written to the genesis file of all nodes.
-	BlockMaxBytes int64 `toml:"block_max_bytes"`
 
 	// VoteExtensionsEnableHeight configures the first height during which
 	// the chain will use and require vote extension data to be present
@@ -109,10 +98,6 @@ type Manifest struct {
 	// -1 denotes it is set at genesis.
 	// 0 denotes it is set at InitChain.
 	VoteExtensionsUpdateHeight int64 `toml:"vote_extensions_update_height"`
-
-	// Defines a minimum size for the vote extensions.
-	VoteExtensionSize uint `toml:"vote_extension_size"`
-
 	// Maximum number of peers to which the node gossips transactions
 	ExperimentalMaxGossipConnectionsToPersistentPeers    uint `toml:"experimental_max_gossip_connections_to_persistent_peers"`
 	ExperimentalMaxGossipConnectionsToNonPersistentPeers uint `toml:"experimental_max_gossip_connections_to_non_persistent_peers"`
@@ -142,7 +127,7 @@ type ManifestNode struct {
 	PersistentPeers []string `toml:"persistent_peers"`
 
 	// Database specifies the database backend: "goleveldb", "cleveldb",
-	// "rocksdb", or "badgerdb". Defaults to goleveldb.
+	// "rocksdb", "boltdb", or "badgerdb". Defaults to goleveldb.
 	Database string `toml:"database"`
 
 	// PrivvalProtocol specifies the protocol used to sign consensus messages:
@@ -158,9 +143,6 @@ type ManifestNode struct {
 	// BlockSyncVersion specifies which version of Block Sync to use (currently
 	// only "v0", the default value).
 	BlockSyncVersion string `toml:"block_sync_version"`
-
-	// BlockSyncAdaptiveSync specifies if the node should use adaptive sync for block sync.
-	BlockSyncAdaptiveSync bool `toml:"block_sync_adaptive_sync"`
 
 	// StateSync enables state sync. The runner automatically configures trusted
 	// block hashes and RPC servers. At least one node in the network must have
@@ -195,15 +177,6 @@ type ManifestNode struct {
 	// It defaults to false so unless the configured, the node will
 	// receive load.
 	SendNoLoad bool `toml:"send_no_load"`
-
-	// UseLibp2p determines if the node should use go-libp2p for networking.
-	// It defaults to false so unless the configured, the node will
-	// use the default CometBFT networking layer.
-	UseLibp2p bool `toml:"use_libp2p"`
-
-	// MempoolType determines the type of mempool to use for cometbft
-	// @see MempoolConfig
-	MempoolType string `toml:"mempool_type"`
 }
 
 // Save saves the testnet manifest to a file.

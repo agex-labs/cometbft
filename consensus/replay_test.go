@@ -62,7 +62,9 @@ func TestMain(m *testing.M) {
 //------------------------------------------------------------------------------------------
 // WAL Tests
 
-// WAL uses selective fsync: signed messages use WriteSync, block parts use Write.
+// TODO: It would be better to verify explicitly which states we can recover from without the wal
+// and which ones we need the wal for - then we'd also be able to only flush the
+// wal writer when we need to, instead of with every message.
 
 func startNewStateAndWaitForBlock(
 	t *testing.T,
@@ -149,60 +151,12 @@ func TestWALCrash(t *testing.T) {
 	}
 
 	for i, tc := range testCases {
+		tc := tc
 		consensusReplayConfig := ResetConfig(fmt.Sprintf("%s_%d", t.Name(), i))
 		t.Run(tc.name, func(t *testing.T) {
 			crashWALandCheckLiveness(t, consensusReplayConfig, tc.initFn, tc.heightToStop)
 		})
 	}
-}
-
-// TestWALCrashOnInternalBlockPartWrite checks liveness after a crash on
-// internal BlockPartMessage Write.
-func TestWALCrashOnInternalBlockPartWrite(t *testing.T) {
-	consensusReplayConfig := ResetConfig(t.Name())
-	walPanicked := make(chan error, 1)
-
-	logger := log.NewNopLogger()
-	blockDB := dbm.NewMemDB()
-	stateDB := blockDB
-	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
-		DiscardABCIResponses: false,
-	})
-	state, err := sm.MakeGenesisStateFromFile(consensusReplayConfig.GenesisFile())
-	require.NoError(t, err)
-
-	privValidator := loadPrivValidator(consensusReplayConfig)
-	cs := newStateWithConfigAndBlockStore(
-		consensusReplayConfig,
-		state,
-		privValidator,
-		kvstore.NewInMemoryApplication(),
-		blockDB,
-	)
-	cs.SetLogger(logger)
-
-	walFile := cs.config.WalFile()
-	_ = os.Remove(walFile)
-
-	csWal, err := cs.OpenWAL(walFile)
-	require.NoError(t, err)
-	cs.wal = &crashOnInternalBlockPartWriteWAL{
-		next:    csWal,
-		panicCh: walPanicked,
-	}
-
-	err = cs.Start()
-	require.NoError(t, err)
-
-	select {
-	case err := <-walPanicked:
-		t.Logf("WAL panicked: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("WAL did not panic on internal block part write")
-	}
-
-	_ = cs.Stop()
-	startNewStateAndWaitForBlock(t, consensusReplayConfig, blockDB, stateStore)
 }
 
 func crashWALandCheckLiveness(t *testing.T, consensusReplayConfig *cfg.Config,
@@ -293,15 +247,6 @@ type crashingWAL struct {
 
 var _ WAL = &crashingWAL{}
 
-// crashOnInternalBlockPartWriteWAL crashes on the first internal BlockPart Write.
-type crashOnInternalBlockPartWriteWAL struct {
-	next    WAL
-	panicCh chan error
-	crashed bool
-}
-
-var _ WAL = &crashOnInternalBlockPartWriteWAL{}
-
 // WALWriteError indicates a WAL crash.
 type WALWriteError struct {
 	msg string
@@ -363,37 +308,6 @@ func (w *crashingWAL) Start() error { return w.next.Start() }
 func (w *crashingWAL) Stop() error  { return w.next.Stop() }
 func (w *crashingWAL) Wait()        { w.next.Wait() }
 
-func (w *crashOnInternalBlockPartWriteWAL) Write(m WALMessage) error {
-	if !w.crashed {
-		if mi, ok := m.(msgInfo); ok && mi.PeerID == "" {
-			if _, ok := mi.Msg.(*BlockPartMessage); ok {
-				w.crashed = true
-				w.panicCh <- WALWriteError{msg: "failed to write internal BlockPartMessage to WAL"}
-				runtime.Goexit()
-				return nil
-			}
-		}
-	}
-	return w.next.Write(m)
-}
-
-func (w *crashOnInternalBlockPartWriteWAL) WriteSync(m WALMessage) error {
-	return w.next.WriteSync(m)
-}
-
-func (w *crashOnInternalBlockPartWriteWAL) FlushAndSync() error { return w.next.FlushAndSync() }
-
-func (w *crashOnInternalBlockPartWriteWAL) SearchForEndHeight(
-	height int64,
-	options *WALSearchOptions,
-) (rd io.ReadCloser, found bool, err error) {
-	return w.next.SearchForEndHeight(height, options)
-}
-
-func (w *crashOnInternalBlockPartWriteWAL) Start() error { return w.next.Start() }
-func (w *crashOnInternalBlockPartWriteWAL) Stop() error  { return w.next.Stop() }
-func (w *crashOnInternalBlockPartWriteWAL) Wait()        { w.next.Wait() }
-
 // ------------------------------------------------------------------------------------------
 
 const numBlocks = 6
@@ -442,8 +356,9 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	startTestRound(css[0], height, round)
 	incrementHeight(vss...)
 	ensureNewRound(newRoundCh, height, 0)
-	blockID1 := ensureNewProposal(proposalCh, height, round)
-	signAddVotes(css[0], cmtproto.PrecommitType, blockID1.Hash, blockID1.PartSetHeader, true, vss[1:nVals]...)
+	ensureNewProposal(proposalCh, height, round)
+	rs := css[0].GetRoundState()
+	signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, vss[1:nVals]...)
 	ensureNewRound(newRoundCh, height+1, 0)
 
 	// HEIGHT 2
@@ -473,8 +388,9 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	if err := css[0].SetProposalAndBlock(proposal, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
-	blockID2 := ensureNewProposal(proposalCh, height, round)
-	signAddVotes(css[0], cmtproto.PrecommitType, blockID2.Hash, blockID2.PartSetHeader, true, vss[1:nVals]...)
+	ensureNewProposal(proposalCh, height, round)
+	rs = css[0].GetRoundState()
+	signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, vss[1:nVals]...)
 	ensureNewRound(newRoundCh, height+1, 0)
 
 	// HEIGHT 3
@@ -504,8 +420,9 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	if err := css[0].SetProposalAndBlock(proposal, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
-	blockID3 := ensureNewProposal(proposalCh, height, round)
-	signAddVotes(css[0], cmtproto.PrecommitType, blockID3.Hash, blockID3.PartSetHeader, true, vss[1:nVals]...)
+	ensureNewProposal(proposalCh, height, round)
+	rs = css[0].GetRoundState()
+	signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, vss[1:nVals]...)
 	ensureNewRound(newRoundCh, height+1, 0)
 
 	// HEIGHT 4
@@ -562,17 +479,18 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	if err := css[0].SetProposalAndBlock(proposal, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
-	blockID4 := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
 
 	removeValidatorTx2 := kvstore.MakeValSetChangeTx(newVal2ABCI, 0)
 	err = assertMempool(css[0].txNotifier).CheckTx(removeValidatorTx2, nil, mempool.TxInfo{})
 	assert.Nil(t, err)
 
+	rs = css[0].GetRoundState()
 	for i := 0; i < nVals+1; i++ {
 		if i == selfIndex {
 			continue
 		}
-		signAddVotes(css[0], cmtproto.PrecommitType, blockID4.Hash, blockID4.PartSetHeader, true, newVss[i])
+		signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, newVss[i])
 	}
 
 	ensureNewRound(newRoundCh, height+1, 0)
@@ -585,12 +503,13 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	newVss[newVssIdx].VotingPower = 25
 	sort.Sort(ValidatorStubsByPower(newVss))
 	selfIndex = valIndexFn(0)
-	blockID5 := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
+	rs = css[0].GetRoundState()
 	for i := 0; i < nVals+1; i++ {
 		if i == selfIndex {
 			continue
 		}
-		signAddVotes(css[0], cmtproto.PrecommitType, blockID5.Hash, blockID5.PartSetHeader, true, newVss[i])
+		signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, newVss[i])
 	}
 	ensureNewRound(newRoundCh, height+1, 0)
 
@@ -621,12 +540,13 @@ func setupChainWithChangingValidators(t *testing.T, name string, nBlocks int) (*
 	if err := css[0].SetProposalAndBlock(proposal, propBlock, propBlockParts, "some peer"); err != nil {
 		t.Fatal(err)
 	}
-	blockID6 := ensureNewProposal(proposalCh, height, round)
+	ensureNewProposal(proposalCh, height, round)
+	rs = css[0].GetRoundState()
 	for i := 0; i < nVals+3; i++ {
 		if i == selfIndex {
 			continue
 		}
-		signAddVotes(css[0], cmtproto.PrecommitType, blockID6.Hash, blockID6.PartSetHeader, true, newVss[i])
+		signAddVotes(css[0], cmtproto.PrecommitType, rs.ProposalBlock.Hash(), rs.ProposalBlockParts.Header(), true, newVss[i])
 	}
 	ensureNewRound(newRoundCh, height+1, 0)
 
@@ -978,10 +898,7 @@ func makeBlocks(n int, state sm.State, privVals []types.PrivValidator) ([]*types
 		if err != nil {
 			return nil, err
 		}
-		block, err := state.MakeBlock(height, test.MakeNTxs(height, 10), lastCommit, nil, state.LastValidators.Proposer.Address)
-		if err != nil {
-			return nil, err
-		}
+		block := state.MakeBlock(height, test.MakeNTxs(height, 10), lastCommit, nil, state.LastValidators.Proposer.Address)
 		blocks[i] = block
 		state.LastBlockID = blockID
 		state.LastBlockHeight = height
@@ -1130,7 +1047,7 @@ func makeBlockchainFromWAL(wal WAL) ([]*types.Block, []*types.ExtendedCommit, er
 
 		switch p := piece.(type) {
 		case EndHeightMessage:
-			// if it's not the first one, we have a full block
+			// if its not the first one, we have a full block
 			if thisBlockParts != nil {
 				pbb := new(cmtproto.Block)
 				bz, err := io.ReadAll(thisBlockParts.GetReader())
@@ -1201,7 +1118,7 @@ func makeBlockchainFromWAL(wal WAL) ([]*types.Block, []*types.ExtendedCommit, er
 	return blocks, extCommits, nil
 }
 
-func readPieceFromWAL(msg *TimedWALMessage) any {
+func readPieceFromWAL(msg *TimedWALMessage) interface{} {
 	// for logging
 	switch m := msg.Msg.(type) {
 	case msgInfo:

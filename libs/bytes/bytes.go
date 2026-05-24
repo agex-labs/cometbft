@@ -58,8 +58,8 @@ func (bz HexBytes) String() string {
 func (bz HexBytes) Format(s fmt.State, verb rune) {
 	switch verb {
 	case 'p':
-		fmt.Fprintf(s, "%p", bz)
+		s.Write([]byte(fmt.Sprintf("%p", bz)))
 	default:
-		fmt.Fprintf(s, "%X", []byte(bz))
+		s.Write([]byte(fmt.Sprintf("%X", []byte(bz))))
 	}
 }

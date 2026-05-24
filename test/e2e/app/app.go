@@ -3,13 +3,12 @@ package app
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,7 +30,6 @@ import (
 const (
 	appVersion                 = 1
 	voteExtensionKey    string = "extensionSum"
-	voteExtensionMaxLen int64  = 1024 * 1024 * 128 //TODO: should be smaller.
 	voteExtensionMaxVal int64  = 128
 	prefixReservedKey   string = "reservedTxKey_"
 	suffixChainID       string = "ChainID"
@@ -50,7 +48,6 @@ type Application struct {
 	cfg             *Config
 	restoreSnapshot *abci.Snapshot
 	restoreChunks   [][]byte
-	appMempool      *AppMempool
 }
 
 // Config allows for the setting of high level parameters for running the e2e Application
@@ -76,9 +73,6 @@ type Config struct {
 	// will persist state to disk. Defaults to 1 (every height), setting this to
 	// 0 disables state persistence.
 	PersistInterval uint64 `toml:"persist_interval"`
-
-	// AppSideMempool specifies whether to use the app-side mempool (mock)
-	AppSideMempool bool `toml:"app_side_mempool"`
 
 	// ValidatorUpdates is a map of heights to validator names and their power,
 	// and will be returned by the ABCI application. For example, the following
@@ -114,9 +108,6 @@ type Config struct {
 	// -1 denotes it is set at genesis.
 	// 0 denotes it is set at InitChain.
 	VoteExtensionsUpdateHeight int64 `toml:"vote_extensions_update_height"`
-
-	// Vote extension padding size, to simulate different vote extension sizes.
-	VoteExtensionSize uint `toml:"vote_extension_size"`
 }
 
 func DefaultConfig(dir string) *Config {
@@ -137,15 +128,11 @@ func NewApplication(cfg *Config) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	logger := log.NewTMLogger(log.NewSyncWriter(os.Stdout))
-
 	return &Application{
-		logger:     logger,
-		state:      state,
-		snapshots:  snapshots,
-		cfg:        cfg,
-		appMempool: NewAppMempool(logger),
+		logger:    log.NewTMLogger(log.NewSyncWriter(os.Stdout)),
+		state:     state,
+		snapshots: snapshots,
+		cfg:       cfg,
 	}, nil
 }
 
@@ -196,7 +183,7 @@ func (app *Application) InitChain(_ context.Context, req *abci.RequestInitChain)
 	// Get validators from genesis
 	if req.Validators != nil {
 		for _, val := range req.Validators {
-
+			val := val
 			if err := app.storeValidator(&val); err != nil {
 				return nil, err
 			}
@@ -229,37 +216,7 @@ func (app *Application) CheckTx(_ context.Context, req *abci.RequestCheckTx) (*a
 		time.Sleep(app.cfg.CheckTxDelay)
 	}
 
-	app.appMempool.InsertTx(req.Tx)
-
 	return &abci.ResponseCheckTx{Code: kvstore.CodeTypeOK, GasWanted: 1}, nil
-}
-
-func (app *Application) InsertTx(ctx context.Context, req *abci.RequestInsertTx) (*abci.ResponseInsertTx, error) {
-	if !app.cfg.AppSideMempool {
-		return nil, errors.New("app-side mempool is not enabled")
-	}
-
-	// same as CheckTx
-	key, _, err := parseTx(req.Tx)
-	if err != nil || key == prefixReservedKey {
-		return &abci.ResponseInsertTx{
-			Code: kvstore.CodeTypeEncodingError,
-		}, nil
-	}
-
-	app.appMempool.InsertTx(req.Tx)
-
-	return &abci.ResponseInsertTx{Code: kvstore.CodeTypeOK}, nil
-}
-
-func (app *Application) ReapTxs(ctx context.Context, req *abci.RequestReapTxs) (*abci.ResponseReapTxs, error) {
-	if !app.cfg.AppSideMempool {
-		return nil, errors.New("app-side mempool is not enabled")
-	}
-
-	txs := app.appMempool.ReapTxs(false)
-
-	return &abci.ResponseReapTxs{Txs: txs.ToSliceOfBytes()}, nil
 }
 
 // FinalizeBlock implements ABCI.
@@ -412,9 +369,7 @@ func (app *Application) ApplySnapshotChunk(_ context.Context, req *abci.RequestA
 // proposal from them when it's our turn to do so. If the current height has
 // vote extension enabled, this method will use vote extensions from the previous
 // height, passed from CometBFT as parameters to construct a special transaction
-// whose value is the sum of all of the vote extensions from the previous round,
-// if voteExtensionSize has not been specified or the sum of all vote extensions
-// sizes, if a size has been specified.
+// whose value is the sum of all of the vote extensions from the previous round.
 //
 // Additionally, we verify the vote extension signatures passed from CometBFT and
 // include all data necessary for such verification in the special transaction's
@@ -428,16 +383,9 @@ func (app *Application) ApplySnapshotChunk(_ context.Context, req *abci.RequestA
 //
 // The special vote extension-generated transaction must fit within an empty block
 // and takes precedence over all other transactions coming from the mempool.
-//
-// It also simulates app-side mempool block-building behavior by reaping transactions from the mempool (if enabled)
 func (app *Application) PrepareProposal(
 	_ context.Context, req *abci.RequestPrepareProposal,
 ) (*abci.ResponsePrepareProposal, error) {
-	// simulate app-side mempool block-building behavior
-	if app.cfg.AppSideMempool {
-		req.Txs = app.appMempool.ReapTxs(true).ToSliceOfBytes()
-	}
-
 	_, areExtensionsEnabled := app.checkHeightAndExtensions(true, req.Height, "PrepareProposal")
 
 	txs := make([][]byte, 0, len(req.Txs)+1)
@@ -538,28 +486,18 @@ func (app *Application) ExtendVote(_ context.Context, req *abci.RequestExtendVot
 		panic(fmt.Errorf("received call to ExtendVote at height %d, when vote extensions are disabled", appHeight))
 	}
 
+	ext := make([]byte, binary.MaxVarintLen64)
+	// We don't care that these values are generated by a weak random number
+	// generator. It's just for test purposes.
+	//nolint:gosec // G404: Use of weak random number generator
+	num := rand.Int63n(voteExtensionMaxVal)
+	extLen := binary.PutVarint(ext, num)
+
 	if app.cfg.VoteExtensionDelay != 0 {
 		time.Sleep(app.cfg.VoteExtensionDelay)
 	}
 
-	var ext []byte
-	var extLen int
-	if app.cfg.VoteExtensionSize != 0 {
-		ext = make([]byte, app.cfg.VoteExtensionSize)
-		if _, err := rand.Read(ext); err != nil {
-			panic(fmt.Errorf("could not extend vote. Len:%d", len(ext)))
-		}
-		extLen = len(ext)
-	} else {
-		ext = make([]byte, 8)
-		if num, err := rand.Int(rand.Reader, big.NewInt(voteExtensionMaxVal)); err != nil {
-			panic(fmt.Errorf("could not extend vote. Len:%d", len(ext)))
-		} else {
-			extLen = binary.PutVarint(ext, num.Int64())
-		}
-	}
-
-	app.logger.Info("generated vote extension", "height", appHeight, "vote_extension", fmt.Sprintf("%x", ext[:4]), "len", extLen)
+	app.logger.Info("generated vote extension", "num", num, "ext", fmt.Sprintf("%x", ext[:extLen]), "height", appHeight)
 	return &abci.ResponseExtendVote{
 		VoteExtension: ext[:extLen],
 	}, nil
@@ -581,9 +519,9 @@ func (app *Application) VerifyVoteExtension(_ context.Context, req *abci.Request
 		}, nil
 	}
 
-	num, err := parseVoteExtension(app.cfg, req.VoteExtension)
+	num, err := parseVoteExtension(req.VoteExtension)
 	if err != nil {
-		app.logger.Error("failed to parse vote extension", "vote_extension", fmt.Sprintf("%x", req.VoteExtension[:4]), "err", err)
+		app.logger.Error("failed to parse vote extension", "vote_extension", req.VoteExtension, "err", err)
 		return &abci.ResponseVerifyVoteExtension{
 			Status: abci.ResponseVerifyVoteExtension_REJECT,
 		}, nil
@@ -593,7 +531,7 @@ func (app *Application) VerifyVoteExtension(_ context.Context, req *abci.Request
 		time.Sleep(app.cfg.VoteExtensionDelay)
 	}
 
-	app.logger.Info("verified vote extension value", "height", req.Height, "vote_extension", fmt.Sprintf("%x", req.VoteExtension[:4]), "num", num)
+	app.logger.Info("verified vote extension value", "height", req.Height, "vote_extension", req.VoteExtension, "num", num)
 	return &abci.ResponseVerifyVoteExtension{
 		Status: abci.ResponseVerifyVoteExtension_ACCEPT,
 	}, nil
@@ -758,7 +696,7 @@ func (app *Application) verifyAndSum(
 			return 0, fmt.Errorf("error when marshaling signed bytes: %w", err)
 		}
 
-		// ... and verify
+		//... and verify
 		valAddr := crypto.Address(vote.Validator.Address).String()
 		pubKeyHex := app.state.Get(prefixReservedKey + valAddr)
 		if len(pubKeyHex) == 0 {
@@ -781,7 +719,7 @@ func (app *Application) verifyAndSum(
 			return 0, errors.New("received vote with invalid signature")
 		}
 
-		extValue, err := parseVoteExtension(app.cfg, vote.VoteExtension)
+		extValue, err := parseVoteExtension(vote.VoteExtension)
 		// The extension's format should have been verified in VerifyVoteExtension
 		if err != nil {
 			return 0, fmt.Errorf("failed to parse vote extension: %w", err)
@@ -846,22 +784,18 @@ func (app *Application) verifyExtensionTx(height int64, payload string) error {
 	return nil
 }
 
-// If extension size was not specified, then parseVoteExtension attempts to parse
-// the given extension data into a positive integer.
-// Otherwise it is the size of the extension.
-func parseVoteExtension(cfg *Config, ext []byte) (int64, error) {
-	if cfg.VoteExtensionSize == 0 {
-		num, errVal := binary.Varint(ext)
-		if errVal == 0 {
-			return 0, errors.New("vote extension is too small to parse")
-		}
-		if errVal < 0 {
-			return 0, errors.New("vote extension value is too large")
-		}
-		if num >= voteExtensionMaxVal {
-			return 0, fmt.Errorf("vote extension value must be smaller than %d (was %d)", voteExtensionMaxVal, num)
-		}
-		return num, nil
+// parseVoteExtension attempts to parse the given extension data into a positive
+// integer value.
+func parseVoteExtension(ext []byte) (int64, error) {
+	num, errVal := binary.Varint(ext)
+	if errVal == 0 {
+		return 0, errors.New("vote extension is too small to parse")
 	}
-	return int64(len(ext)), nil
+	if errVal < 0 {
+		return 0, errors.New("vote extension value is too large")
+	}
+	if num >= voteExtensionMaxVal {
+		return 0, fmt.Errorf("vote extension value must be smaller than %d (was %d)", voteExtensionMaxVal, num)
+	}
+	return num, nil
 }

@@ -2,7 +2,6 @@ package types
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -11,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/cometbft/cometbft/crypto/merkle"
-	"github.com/cometbft/cometbft/crypto/tmhash"
 	cmtmath "github.com/cometbft/cometbft/libs/math"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 )
@@ -37,10 +35,7 @@ const (
 var ErrTotalVotingPowerOverflow = fmt.Errorf("total voting power of resulting valset exceeds max %d",
 	MaxTotalVotingPower)
 
-// ErrProposerNotInVals is returned if the proposer is not in the validator set.
-var ErrProposerNotInVals = errors.New("proposer not in validator set")
-
-// ValidatorSet represents a set of *Validator at a given height.
+// ValidatorSet represent a set of *Validator at a given height.
 //
 // The validators can be fetched by address or index.
 // The index is in order of .VotingPower, so the indices are fixed for all
@@ -60,8 +55,6 @@ type ValidatorSet struct {
 
 	// cached (unexported)
 	totalVotingPower int64
-	// true if all validators have the same type of public key or if the set is empty.
-	allKeysHaveSameType bool
 }
 
 // NewValidatorSet initializes a ValidatorSet by copying over the values from
@@ -75,9 +68,7 @@ type ValidatorSet struct {
 // MaxVotesCount - commits by a validator set larger than this will fail
 // validation.
 func NewValidatorSet(valz []*Validator) *ValidatorSet {
-	vals := &ValidatorSet{
-		allKeysHaveSameType: true,
-	}
+	vals := &ValidatorSet{}
 	err := vals.updateWithChangeSet(valz, false)
 	if err != nil {
 		panic(fmt.Sprintf("Cannot create validator set: %v", err))
@@ -103,13 +94,7 @@ func (vals *ValidatorSet) ValidateBasic() error {
 		return fmt.Errorf("proposer failed validate basic, error: %w", err)
 	}
 
-	for _, val := range vals.Validators {
-		if bytes.Equal(val.Address, vals.Proposer.Address) {
-			return nil
-		}
-	}
-
-	return ErrProposerNotInVals
+	return nil
 }
 
 // IsNilOrEmpty returns true if validator set is nil or empty.
@@ -192,7 +177,7 @@ func (vals *ValidatorSet) incrementProposerPriority() *Validator {
 	return mostest
 }
 
-// computeAvgProposerPriority should not be called on an empty validator set.
+// Should not be called on an empty validator set.
 func (vals *ValidatorSet) computeAvgProposerPriority() int64 {
 	n := int64(len(vals.Validators))
 	sum := big.NewInt(0)
@@ -208,8 +193,7 @@ func (vals *ValidatorSet) computeAvgProposerPriority() int64 {
 	panic(fmt.Sprintf("Cannot represent avg ProposerPriority as an int64 %v", avg))
 }
 
-// computeMaxMinPriorityDiff computes the difference between the max and min
-// ProposerPriority of that set.
+// Compute the difference between the max and min ProposerPriority of that set.
 func computeMaxMinPriorityDiff(vals *ValidatorSet) int64 {
 	if vals.IsNilOrEmpty() {
 		panic("empty validator set")
@@ -249,7 +233,7 @@ func (vals *ValidatorSet) shiftByAvgProposerPriority() {
 	}
 }
 
-// validatorListCopy makes a copy of the validator list.
+// Makes a copy of the validator list.
 func validatorListCopy(valsList []*Validator) []*Validator {
 	if valsList == nil {
 		return nil
@@ -264,10 +248,9 @@ func validatorListCopy(valsList []*Validator) []*Validator {
 // Copy each validator into a new ValidatorSet.
 func (vals *ValidatorSet) Copy() *ValidatorSet {
 	return &ValidatorSet{
-		Validators:          validatorListCopy(vals.Validators),
-		Proposer:            vals.Proposer,
-		totalVotingPower:    vals.totalVotingPower,
-		allKeysHaveSameType: vals.allKeysHaveSameType,
+		Validators:       validatorListCopy(vals.Validators),
+		Proposer:         vals.Proposer,
+		totalVotingPower: vals.totalVotingPower,
 	}
 }
 
@@ -285,21 +268,9 @@ func (vals *ValidatorSet) HasAddress(address []byte) bool {
 // GetByAddress returns an index of the validator with address and validator
 // itself (copy) if found. Otherwise, -1 and nil are returned.
 func (vals *ValidatorSet) GetByAddress(address []byte) (index int32, val *Validator) {
-	i, val := vals.GetByAddressMut(address)
-	if i == -1 {
-		return -1, nil
-	}
-	return i, val.Copy()
-}
-
-// GetByAddressMut returns an index of the validator with address and the
-// direct validator object if found. Mutations on this return value affect the validator set.
-// This method should be used by callers who will not mutate Val.
-// Otherwise, -1 and nil are returned.
-func (vals *ValidatorSet) GetByAddressMut(address []byte) (index int32, val *Validator) {
 	for idx, val := range vals.Validators {
 		if bytes.Equal(val.Address, address) {
-			return int32(idx), val
+			return int32(idx), val.Copy()
 		}
 	}
 	return -1, nil
@@ -322,40 +293,29 @@ func (vals *ValidatorSet) Size() int {
 	return len(vals.Validators)
 }
 
-// updateTotalVotingPower forces recalculation of the set's total voting power.
-// Returns an error if total voting power exceeds MaxTotalVotingPower.
-func (vals *ValidatorSet) updateTotalVotingPower() error {
+// Forces recalculation of the set's total voting power.
+// Panics if total voting power is bigger than MaxTotalVotingPower.
+func (vals *ValidatorSet) updateTotalVotingPower() {
 	sum := int64(0)
 	for _, val := range vals.Validators {
 		// mind overflow
 		sum = safeAddClip(sum, val.VotingPower)
 		if sum > MaxTotalVotingPower {
-			return fmt.Errorf("total voting power %d exceeds maximum %d", sum, MaxTotalVotingPower)
+			panic(fmt.Sprintf(
+				"Total voting power should be guarded to not exceed %v; got: %v",
+				MaxTotalVotingPower,
+				sum))
 		}
 	}
 
 	vals.totalVotingPower = sum
-	return nil
-}
-
-// TotalVotingPowerSafe returns the sum of the voting powers of all validators,
-// or an error if the total exceeds MaxTotalVotingPower.
-func (vals *ValidatorSet) TotalVotingPowerSafe() (int64, error) {
-	if vals.totalVotingPower == 0 {
-		if err := vals.updateTotalVotingPower(); err != nil {
-			return 0, err
-		}
-	}
-	return vals.totalVotingPower, nil
 }
 
 // TotalVotingPower returns the sum of the voting powers of all validators.
 // It recomputes the total voting power if required.
 func (vals *ValidatorSet) TotalVotingPower() int64 {
 	if vals.totalVotingPower == 0 {
-		if err := vals.updateTotalVotingPower(); err != nil {
-			panic(err)
-		}
+		vals.updateTotalVotingPower()
 	}
 	return vals.totalVotingPower
 }
@@ -384,31 +344,12 @@ func (vals *ValidatorSet) findProposer() *Validator {
 
 // Hash returns the Merkle root hash build using validators (as leaves) in the
 // set.
-//
-// See merkle.HashFromByteSlices.
 func (vals *ValidatorSet) Hash() []byte {
 	bzs := make([][]byte, len(vals.Validators))
 	for i, val := range vals.Validators {
 		bzs[i] = val.Bytes()
 	}
 	return merkle.HashFromByteSlices(bzs)
-}
-
-// ProposerPriorityHash returns the tmhash of the proposer priorities.
-// Validator set must be sorted to get the same hash.
-// If the validator set is empty, nil is returned.
-func (vals *ValidatorSet) ProposerPriorityHash() []byte {
-	if len(vals.Validators) == 0 {
-		return nil
-	}
-
-	buf := make([]byte, binary.MaxVarintLen64*len(vals.Validators))
-	offset := 0
-	for _, val := range vals.Validators {
-		n := binary.PutVarint(buf[offset:], val.ProposerPriority)
-		offset += n
-	}
-	return tmhash.Sum(buf[:offset])
 }
 
 // Iterate will run the given function over the set.
@@ -421,8 +362,7 @@ func (vals *ValidatorSet) Iterate(fn func(index int, val *Validator) bool) {
 	}
 }
 
-// processChanges checks changes against duplicates,
-// splits the changes in updates and
+// Checks changes against duplicates, splits the changes in updates and
 // removals, sorts them by address.
 //
 // Returns:
@@ -490,7 +430,7 @@ func verifyUpdates(
 	removedPower int64,
 ) (tvpAfterUpdatesBeforeRemovals int64, err error) {
 	delta := func(update *Validator, vals *ValidatorSet) int64 {
-		_, val := vals.GetByAddressMut(update.Address)
+		_, val := vals.GetByAddress(update.Address)
 		if val != nil {
 			return update.VotingPower - val.VotingPower
 		}
@@ -537,7 +477,7 @@ func numNewValidators(updates []*Validator, vals *ValidatorSet) int {
 func computeNewPriorities(updates []*Validator, vals *ValidatorSet, updatedTotalVotingPower int64) {
 	for _, valUpdate := range updates {
 		address := valUpdate.Address
-		_, val := vals.GetByAddressMut(address)
+		_, val := vals.GetByAddress(address)
 		if val == nil {
 			// add val
 			// Set ProposerPriority to -C*totalVotingPower (with C ~= 1.125) to make sure validators can't
@@ -595,14 +535,13 @@ func (vals *ValidatorSet) applyUpdates(updates []*Validator) {
 	vals.Validators = merged[:i]
 }
 
-// verifyRemovals checks that the validators to be removed are part of the
-// validator set.
+// Checks that the validators to be removed are part of the validator set.
 // No changes are made to the validator set 'vals'.
 func verifyRemovals(deletes []*Validator, vals *ValidatorSet) (votingPower int64, err error) {
 	removedVotingPower := int64(0)
 	for _, valUpdate := range deletes {
 		address := valUpdate.Address
-		_, val := vals.GetByAddressMut(address)
+		_, val := vals.GetByAddress(address)
 		if val == nil {
 			return removedVotingPower, fmt.Errorf("failed to find validator %X to remove", address)
 		}
@@ -614,8 +553,7 @@ func verifyRemovals(deletes []*Validator, vals *ValidatorSet) (votingPower int64
 	return removedVotingPower, nil
 }
 
-// applyRemovals removes the validators specified in 'deletes' from validator
-// set 'vals'.
+// Removes the validators specified in 'deletes' from validator set 'vals'.
 // Should not fail as verification has been done before.
 // Expects vals to be sorted by address (done by applyUpdates).
 func (vals *ValidatorSet) applyRemovals(deletes []*Validator) {
@@ -644,8 +582,7 @@ func (vals *ValidatorSet) applyRemovals(deletes []*Validator) {
 	vals.Validators = merged[:i]
 }
 
-// updateWithChangeSet is the main function used by UpdateWithChangeSet(
-// ) and NewValidatorSet().
+// Main function used by UpdateWithChangeSet() and NewValidatorSet().
 // If 'allowDeletes' is false then delete operations (identified by validators with voting power 0)
 // are not allowed and will trigger an error if present in 'changes'.
 // The 'allowDeletes' flag is set to false by NewValidatorSet() and to true by UpdateWithChangeSet().
@@ -690,12 +627,7 @@ func (vals *ValidatorSet) updateWithChangeSet(changes []*Validator, allowDeletes
 	vals.applyUpdates(updates)
 	vals.applyRemovals(deletes)
 
-	// Should go after additions.
-	vals.checkAllKeysHaveSameType()
-
-	if err = vals.updateTotalVotingPower(); err != nil {
-		panic(err)
-	}
+	vals.updateTotalVotingPower() // will panic if total voting power > MaxTotalVotingPower
 
 	// Scale and center.
 	vals.RescalePriorities(PriorityWindowSizeFactor * vals.TotalVotingPower())
@@ -731,48 +663,6 @@ func (vals *ValidatorSet) VerifyCommit(chainID string, blockID BlockID,
 	return VerifyCommit(chainID, vals, blockID, height, commit)
 }
 
-// VerifyCommitExtended similar to VerifyCommit but for extended commits.
-// extCommit must already be validated by ValidateBasic.
-func (vals *ValidatorSet) VerifyCommitExtended(
-	chainID string,
-	blockID BlockID,
-	height int64,
-	extCommit *ExtendedCommit,
-) error {
-	if extCommit == nil {
-		return errors.New("nil extended commit")
-	}
-
-	// 1. ensure vote extensions
-	err := extCommit.EnsureExtensions(true)
-	if err != nil {
-		return err
-	}
-
-	// 2. verify regular commit
-	err = vals.VerifyCommit(chainID, blockID, height, extCommit.ToCommit())
-	if err != nil {
-		return err
-	}
-
-	// 3. check signatures
-	for idx := range extCommit.ExtendedSignatures {
-		_, val := vals.GetByIndex(int32(idx))
-
-		// should not happen as we verified the commit above
-		if val == nil {
-			return fmt.Errorf("unable to find val #%d out of %d vals", idx, vals.Size())
-		}
-
-		vote := extCommit.GetExtendedVote(int32(idx))
-		if err := vote.VerifyExtension(chainID, val.PubKey); err != nil {
-			return fmt.Errorf("invalid vote extension signature (val #%d): %w", idx, err)
-		}
-	}
-
-	return nil
-}
-
 // LIGHT CLIENT VERIFICATION METHODS
 
 // VerifyCommitLight verifies +2/3 of the set had signed the given commit.
@@ -783,20 +673,7 @@ func (vals *ValidatorSet) VerifyCommitLight(chainID string, blockID BlockID,
 	return VerifyCommitLight(chainID, vals, blockID, height, commit)
 }
 
-// VerifyCommitLightWithCache verifies +2/3 of the set had signed the given commit.
-// It does NOT count all signatures.
-//
-// The cache provided will be used to skip signature verification for entries where the
-// key (signature), validator pubkey, and vote sign bytes all match.
-// Additionally, any verified signatures will be added to the cache.
-func (vals *ValidatorSet) VerifyCommitLightWithCache(chainID string, blockID BlockID,
-	height int64, commit *Commit,
-	verifiedSignatureCache *SignatureCache,
-) error {
-	return VerifyCommitLightWithCache(chainID, vals, blockID, height, commit, verifiedSignatureCache)
-}
-
-// VerifyCommitLightAllSignatures verifies +2/3 of the set had signed the given commit.
+// VerifyCommitLight verifies +2/3 of the set had signed the given commit.
 // It DOES count all signatures.
 func (vals *ValidatorSet) VerifyCommitLightAllSignatures(chainID string, blockID BlockID,
 	height int64, commit *Commit,
@@ -813,23 +690,6 @@ func (vals *ValidatorSet) VerifyCommitLightTrusting(
 	trustLevel cmtmath.Fraction,
 ) error {
 	return VerifyCommitLightTrusting(chainID, vals, commit, trustLevel)
-}
-
-// VerifyCommitLightTrustingAllSignatures verifies that trustLevel of the validator set signed
-// this commit.
-// It does NOT count all signatures.
-// CONTRACT: must run ValidateBasic() on commit before verifying.
-//
-// The cache provided will be used to skip signature verification for entries where the
-// key (signature), validator pubkey, and vote sign bytes all match.
-// Additionally, any verified signatures will be added to the cache.
-func (vals *ValidatorSet) VerifyCommitLightTrustingWithCache(
-	chainID string,
-	commit *Commit,
-	trustLevel cmtmath.Fraction,
-	verifiedSignatureCache *SignatureCache,
-) error {
-	return VerifyCommitLightTrustingWithCache(chainID, vals, commit, trustLevel, verifiedSignatureCache)
 }
 
 // VerifyCommitLightTrusting verifies that trustLevel of the validator set signed
@@ -861,37 +721,7 @@ func (vals *ValidatorSet) findPreviousProposer() *Validator {
 	return previousProposer
 }
 
-func (vals *ValidatorSet) checkAllKeysHaveSameType() {
-	if vals.Size() == 0 {
-		vals.allKeysHaveSameType = true
-		return
-	}
-
-	firstKeyType := ""
-	for _, val := range vals.Validators {
-		if firstKeyType == "" {
-			// XXX: Should only be the case in tests.
-			if val.PubKey == nil {
-				continue
-			}
-			firstKeyType = val.PubKey.Type()
-		}
-		if val.PubKey.Type() != firstKeyType {
-			vals.allKeysHaveSameType = false
-			return
-		}
-	}
-
-	vals.allKeysHaveSameType = true
-}
-
-// AllKeysHaveSameType returns true if all validators have the same type of
-// public key or if the set is empty.
-func (vals *ValidatorSet) AllKeysHaveSameType() bool {
-	return vals.allKeysHaveSameType
-}
-
-// -----------------
+//-----------------
 
 // IsErrNotEnoughVotingPowerSigned returns true if err is
 // ErrNotEnoughVotingPowerSigned.
@@ -1023,7 +853,6 @@ func ValidatorSetFromProto(vp *cmtproto.ValidatorSet) (*ValidatorSet, error) {
 		valsProto[i] = v
 	}
 	vals.Validators = valsProto
-	vals.checkAllKeysHaveSameType()
 
 	p, err := ValidatorFromProto(vp.GetProposer())
 	if err != nil {
@@ -1037,10 +866,7 @@ func ValidatorSetFromProto(vp *cmtproto.ValidatorSet) (*ValidatorSet, error) {
 	// power hence we need to recompute it.
 	// FIXME: We should look to remove TotalVotingPower from proto or add it in the validators hash
 	// so we don't have to do this
-	// NOTE: Use TotalVotingPowerSafe to return error instead of panicking on invalid input.
-	if _, err := vals.TotalVotingPowerSafe(); err != nil {
-		return nil, err
-	}
+	vals.TotalVotingPower()
 
 	return vals, vals.ValidateBasic()
 }
@@ -1063,11 +889,8 @@ func ValidatorSetFromExistingValidators(valz []*Validator) (*ValidatorSet, error
 	vals := &ValidatorSet{
 		Validators: valz,
 	}
-	vals.checkAllKeysHaveSameType()
 	vals.Proposer = vals.findPreviousProposer()
-	if err := vals.updateTotalVotingPower(); err != nil {
-		return nil, err
-	}
+	vals.updateTotalVotingPower()
 	sort.Sort(ValidatorsByVotingPower(vals.Validators))
 	return vals, nil
 }

@@ -87,7 +87,7 @@ func (cli *grpcClient) OnStart() error {
 
 RETRY_LOOP:
 	for {
-		conn, err := grpc.NewClient(cli.addr,
+		conn, err := grpc.Dial(cli.addr,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithContextDialer(dialerFunc),
 		)
@@ -196,14 +196,6 @@ func (cli *grpcClient) Info(ctx context.Context, req *types.RequestInfo) (*types
 
 func (cli *grpcClient) CheckTx(ctx context.Context, req *types.RequestCheckTx) (*types.ResponseCheckTx, error) {
 	return cli.client.CheckTx(ctx, req, grpc.WaitForReady(true))
-}
-
-func (cli *grpcClient) InsertTx(ctx context.Context, req *types.RequestInsertTx) (*types.ResponseInsertTx, error) {
-	return cli.client.InsertTx(ctx, req, grpc.WaitForReady(true))
-}
-
-func (cli *grpcClient) ReapTxs(ctx context.Context, req *types.RequestReapTxs) (*types.ResponseReapTxs, error) {
-	return cli.client.ReapTxs(ctx, req, grpc.WaitForReady(true))
 }
 
 func (cli *grpcClient) Query(ctx context.Context, req *types.RequestQuery) (*types.ResponseQuery, error) {

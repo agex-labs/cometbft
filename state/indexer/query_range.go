@@ -15,15 +15,15 @@ type QueryRanges map[string]QueryRange
 
 // QueryRange defines a range within a query condition.
 type QueryRange struct {
-	LowerBound        any // int || time.Time
-	UpperBound        any // int || time.Time
+	LowerBound        interface{} // int || time.Time
+	UpperBound        interface{} // int || time.Time
 	Key               string
 	IncludeLowerBound bool
 	IncludeUpperBound bool
 }
 
 // AnyBound returns either the lower bound if non-nil, otherwise the upper bound.
-func (qr QueryRange) AnyBound() any {
+func (qr QueryRange) AnyBound() interface{} {
 	if qr.LowerBound != nil {
 		return qr.LowerBound
 	}
@@ -33,7 +33,7 @@ func (qr QueryRange) AnyBound() any {
 
 // LowerBoundValue returns the value for the lower bound. If the lower bound is
 // nil, nil will be returned.
-func (qr QueryRange) LowerBoundValue() any {
+func (qr QueryRange) LowerBoundValue() interface{} {
 	if qr.LowerBound == nil {
 		return nil
 	}
@@ -66,7 +66,7 @@ func (qr QueryRange) LowerBoundValue() any {
 
 // UpperBoundValue returns the value for the upper bound. If the upper bound is
 // nil, nil will be returned.
-func (qr QueryRange) UpperBoundValue() any {
+func (qr QueryRange) UpperBoundValue() interface{} {
 	if qr.UpperBound == nil {
 		return nil
 	}
@@ -190,7 +190,7 @@ func IsRangeOperation(op syntax.Token) bool {
 	}
 }
 
-func conditionArg(c syntax.Condition) any {
+func conditionArg(c syntax.Condition) interface{} {
 	if c.Arg == nil {
 		return nil
 	}

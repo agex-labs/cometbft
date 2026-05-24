@@ -36,10 +36,10 @@ var InspectCmd = &cobra.Command{
 func init() {
 	InspectCmd.Flags().
 		String("rpc.laddr",
-			config.RPC.ListenAddress, "RPC listener address. Port required")
+			config.RPC.ListenAddress, "RPC listenener address. Port required")
 	InspectCmd.Flags().
 		String("db-backend",
-			config.DBBackend, "database backend: goleveldb | cleveldb | rocksdb | badgerdb")
+			config.DBBackend, "database backend: goleveldb | cleveldb | boltdb | rocksdb | badgerdb")
 	InspectCmd.Flags().
 		String("db-dir", config.DBPath, "database directory")
 }

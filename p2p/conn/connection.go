@@ -17,6 +17,7 @@ import (
 	"github.com/cometbft/cometbft/config"
 	flow "github.com/cometbft/cometbft/libs/flowrate"
 	"github.com/cometbft/cometbft/libs/log"
+	cmtmath "github.com/cometbft/cometbft/libs/math"
 	"github.com/cometbft/cometbft/libs/protoio"
 	"github.com/cometbft/cometbft/libs/service"
 	cmtsync "github.com/cometbft/cometbft/libs/sync"
@@ -34,8 +35,8 @@ const (
 
 	// some of these defaults are written in the user config
 	// flushThrottle, sendRate, recvRate
-	// TODO: remove values present in config.
-	defaultFlushThrottle = 10 * time.Millisecond
+	// TODO: remove values present in config
+	defaultFlushThrottle = 100 * time.Millisecond
 
 	defaultSendQueueCapacity   = 1
 	defaultRecvBufferCapacity  = 4096
@@ -49,7 +50,7 @@ const (
 
 type (
 	receiveCbFunc func(chID byte, msgBytes []byte)
-	errorCbFunc   func(any)
+	errorCbFunc   func(interface{})
 )
 
 /*
@@ -289,10 +290,9 @@ func (c *MConnection) FlushStop() {
 		// Send and flush all pending msgs.
 		// Since sendRoutine has exited, we can call this
 		// safely
-		w := protoio.NewDelimitedWriter(c.bufConnWriter)
-		eof := c.sendSomePacketMsgs(w)
+		eof := c.sendSomePacketMsgs()
 		for !eof {
-			eof = c.sendSomePacketMsgs(w)
+			eof = c.sendSomePacketMsgs()
 		}
 		c.flush()
 
@@ -343,7 +343,7 @@ func (c *MConnection) _recover() {
 	}
 }
 
-func (c *MConnection) stopForError(r any) {
+func (c *MConnection) stopForError(r interface{}) {
 	if err := c.Stop(); err != nil {
 		c.Logger.Error("Error stopping connection", "err", err)
 	}
@@ -481,7 +481,7 @@ FOR_LOOP:
 			break FOR_LOOP
 		case <-c.send:
 			// Send some PacketMsgs
-			eof := c.sendSomePacketMsgs(protoWriter)
+			eof := c.sendSomePacketMsgs()
 			if !eof {
 				// Keep sendRoutine awake.
 				select {
@@ -508,79 +508,56 @@ FOR_LOOP:
 
 // Returns true if messages from channels were exhausted.
 // Blocks in accordance to .sendMonitor throttling.
-func (c *MConnection) sendSomePacketMsgs(w protoio.Writer) bool {
+func (c *MConnection) sendSomePacketMsgs() bool {
 	// Block until .sendMonitor says we can write.
 	// Once we're ready we send more than we asked for,
 	// but amortized it should even out.
-	c.sendMonitor.Limit(c._maxPacketMsgSize, c.config.SendRate, true)
+	c.sendMonitor.Limit(c._maxPacketMsgSize, atomic.LoadInt64(&c.config.SendRate), true)
 
 	// Now send some PacketMsgs.
-	return c.sendBatchPacketMsgs(w, numBatchPacketMsgs)
-}
-
-// Returns true if messages from channels were exhausted.
-func (c *MConnection) sendBatchPacketMsgs(w protoio.Writer, batchSize int) bool {
-	// Send a batch of PacketMsgs.
-	totalBytesWritten := 0
-	defer func() {
-		if totalBytesWritten > 0 {
-			c.sendMonitor.Update(totalBytesWritten)
-		}
-	}()
-	for i := 0; i < batchSize; i++ {
-		channel := selectChannelToGossipOn(c.channels)
-		// nothing to send across any channel.
-		if channel == nil {
+	for i := 0; i < numBatchPacketMsgs; i++ {
+		if c.sendPacketMsg() {
 			return true
 		}
-		bytesWritten, err := c.sendPacketMsgOnChannel(w, channel)
-		if err {
-			return true
-		}
-		totalBytesWritten += bytesWritten
 	}
 	return false
 }
 
-// selects a channel to gossip our next message on.
-// TODO: Make "batchChannelToGossipOn", so we can do our proto marshaling overheads in parallel,
-// and we can avoid re-checking for `isSendPending`.
-// We can easily mock the recentlySent differences for the batch choosing.
-func selectChannelToGossipOn(channels []*Channel) *Channel {
+// Returns true if messages from channels were exhausted.
+func (c *MConnection) sendPacketMsg() bool {
 	// Choose a channel to create a PacketMsg from.
 	// The chosen channel will be the one whose recentlySent/priority is the least.
 	var leastRatio float32 = math.MaxFloat32
 	var leastChannel *Channel
-	for _, channel := range channels {
+	for _, channel := range c.channels {
 		// If nothing to send, skip this channel
-		// TODO: Skip continually looking for isSendPending on channels we've already skipped in this batch-send.
 		if !channel.isSendPending() {
 			continue
 		}
 		// Get ratio, and keep track of lowest ratio.
-		// TODO: RecentlySent right now is bytes. This should be refactored to num messages to fix
-		// gossip prioritization bugs.
 		ratio := float32(channel.recentlySent) / float32(channel.desc.Priority)
 		if ratio < leastRatio {
 			leastRatio = ratio
 			leastChannel = channel
 		}
 	}
-	return leastChannel
-}
 
-// returns (num_bytes_written, error_occurred).
-func (c *MConnection) sendPacketMsgOnChannel(w protoio.Writer, sendChannel *Channel) (int, bool) {
+	// Nothing to send?
+	if leastChannel == nil {
+		return true
+	}
+	// c.Logger.Info("Found a msgPacket to send")
+
 	// Make & send a PacketMsg from this channel
-	n, err := sendChannel.writePacketMsgTo(w)
+	_n, err := leastChannel.writePacketMsgTo(c.bufConnWriter)
 	if err != nil {
 		c.Logger.Error("Failed to write PacketMsg", "err", err)
 		c.stopForError(err)
-		return n, true
+		return true
 	}
-	// TODO: Change this to only add flush signals at the start and end of the batch.
+	c.sendMonitor.Update(_n)
 	c.flushTimer.Set()
-	return n, false
+	return false
 }
 
 // recvRoutine reads PacketMsgs and reconstructs the message using the channels' "recving" buffer.
@@ -618,7 +595,7 @@ FOR_LOOP:
 		c.recvMonitor.Update(_n)
 		if err != nil {
 			// stopServices was invoked and we are shutting down
-			// receiving is expected to fail since we will close the connection
+			// receiving is excpected to fail since we will close the connection
 			select {
 			case <-c.quitRecvRoutine:
 				break FOR_LOOP
@@ -736,6 +713,7 @@ func (c *MConnection) Status() ConnectionStatus {
 	status.RecvMonitor = c.recvMonitor.Status()
 	status.Channels = make([]ChannelStatus, len(c.channels))
 	for i, channel := range c.channels {
+		channel := channel
 		status.Channels[i] = ChannelStatus{
 			ID:                channel.desc.ID,
 			SendQueueCapacity: cap(channel.sendQueue),
@@ -783,10 +761,6 @@ type Channel struct {
 	sending       []byte
 	recentlySent  int64 // exponential moving average
 
-	nextPacketMsg           *tmp2p.PacketMsg
-	nextP2pWrapperPacketMsg *tmp2p.Packet_PacketMsg
-	nextPacket              *tmp2p.Packet
-
 	maxPacketMsgPayloadSize int
 
 	Logger log.Logger
@@ -802,9 +776,6 @@ func newChannel(conn *MConnection, desc ChannelDescriptor) *Channel {
 		desc:                    desc,
 		sendQueue:               make(chan []byte, desc.SendQueueCapacity),
 		recving:                 make([]byte, 0, desc.RecvBufferCapacity),
-		nextPacketMsg:           &tmp2p.PacketMsg{ChannelID: int32(desc.ID)},
-		nextP2pWrapperPacketMsg: &tmp2p.Packet_PacketMsg{},
-		nextPacket:              &tmp2p.Packet{},
 		maxPacketMsgPayloadSize: conn.config.MaxPacketMsgPayloadSize,
 	}
 }
@@ -851,8 +822,8 @@ func (ch *Channel) canSend() bool {
 }
 
 // Returns true if any PacketMsgs are pending to be sent.
-// Call before calling updateNextPacket
-// Goroutine-safe.
+// Call before calling nextPacketMsg()
+// Goroutine-safe
 func (ch *Channel) isSendPending() bool {
 	if len(ch.sending) == 0 {
 		if len(ch.sendQueue) == 0 {
@@ -863,35 +834,30 @@ func (ch *Channel) isSendPending() bool {
 	return true
 }
 
-// Updates the nextPacket proto message for us to send.
-// Not goroutine-safe.
-func (ch *Channel) updateNextPacket() {
+// Creates a new PacketMsg to send.
+// Not goroutine-safe
+func (ch *Channel) nextPacketMsg() tmp2p.PacketMsg {
+	packet := tmp2p.PacketMsg{ChannelID: int32(ch.desc.ID)}
 	maxSize := ch.maxPacketMsgPayloadSize
+	packet.Data = ch.sending[:cmtmath.MinInt(maxSize, len(ch.sending))]
 	if len(ch.sending) <= maxSize {
-		ch.nextPacketMsg.Data = ch.sending
-		ch.nextPacketMsg.EOF = true
+		packet.EOF = true
 		ch.sending = nil
 		atomic.AddInt32(&ch.sendQueueSize, -1) // decrement sendQueueSize
 	} else {
-		ch.nextPacketMsg.Data = ch.sending[:maxSize]
-		ch.nextPacketMsg.EOF = false
-		ch.sending = ch.sending[maxSize:]
+		packet.EOF = false
+		ch.sending = ch.sending[cmtmath.MinInt(maxSize, len(ch.sending)):]
 	}
-
-	ch.nextP2pWrapperPacketMsg.PacketMsg = ch.nextPacketMsg
-	ch.nextPacket.Sum = ch.nextP2pWrapperPacketMsg
+	return packet
 }
 
 // Writes next PacketMsg to w and updates c.recentlySent.
-// Not goroutine-safe.
-func (ch *Channel) writePacketMsgTo(w protoio.Writer) (n int, err error) {
-	ch.updateNextPacket()
-	n, err = w.WriteMsg(ch.nextPacket)
-	if err != nil {
-		return 0, err
-	}
+// Not goroutine-safe
+func (ch *Channel) writePacketMsgTo(w io.Writer) (n int, err error) {
+	packet := ch.nextPacketMsg()
+	n, err = protoio.NewDelimitedWriter(w).WriteMsg(mustWrapPacket(&packet))
 	atomic.AddInt64(&ch.recentlySent, int64(n))
-	return n, nil
+	return
 }
 
 // Handles incoming PacketMsgs. It returns a message bytes if message is
@@ -930,26 +896,32 @@ func (ch *Channel) updateStats() {
 
 // mustWrapPacket takes a packet kind (oneof) and wraps it in a tmp2p.Packet message.
 func mustWrapPacket(pb proto.Message) *tmp2p.Packet {
-	msg := &tmp2p.Packet{}
-	mustWrapPacketInto(pb, msg)
-	return msg
-}
+	var msg tmp2p.Packet
 
-func mustWrapPacketInto(pb proto.Message, dst *tmp2p.Packet) {
 	switch pb := pb.(type) {
+	case *tmp2p.Packet: // already a packet
+		msg = *pb
 	case *tmp2p.PacketPing:
-		dst.Sum = &tmp2p.Packet_PacketPing{
-			PacketPing: pb,
+		msg = tmp2p.Packet{
+			Sum: &tmp2p.Packet_PacketPing{
+				PacketPing: pb,
+			},
 		}
 	case *tmp2p.PacketPong:
-		dst.Sum = &tmp2p.Packet_PacketPong{
-			PacketPong: pb,
+		msg = tmp2p.Packet{
+			Sum: &tmp2p.Packet_PacketPong{
+				PacketPong: pb,
+			},
 		}
 	case *tmp2p.PacketMsg:
-		dst.Sum = &tmp2p.Packet_PacketMsg{
-			PacketMsg: pb,
+		msg = tmp2p.Packet{
+			Sum: &tmp2p.Packet_PacketMsg{
+				PacketMsg: pb,
+			},
 		}
 	default:
 		panic(fmt.Errorf("unknown packet type %T", pb))
 	}
+
+	return &msg
 }

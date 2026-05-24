@@ -54,6 +54,7 @@ func TestLightBlockValidateBasic(t *testing.T) {
 			assert.NoError(t, err, tc.name)
 		}
 	}
+
 }
 
 func TestLightBlockProtobuf(t *testing.T) {
@@ -106,6 +107,7 @@ func TestLightBlockProtobuf(t *testing.T) {
 			assert.Equal(t, lightBlock, lb)
 		}
 	}
+
 }
 
 func TestSignedHeaderValidateBasic(t *testing.T) {
@@ -145,12 +147,13 @@ func TestSignedHeaderValidateBasic(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.testName, func(t *testing.T) {
 			sh := SignedHeader{
 				Header: tc.shHeader,
 				Commit: tc.shCommit,
 			}
-			err := sh.ValidateBasic(validSignedHeader.ChainID)
+			err := sh.ValidateBasic(validSignedHeader.Header.ChainID)
 			assert.Equalf(
 				t,
 				tc.expectErr,

@@ -10,7 +10,7 @@ import (
 )
 
 // DefaultDirPerm is the default permissions used when creating directories.
-const DefaultDirPerm = 0o700
+const DefaultDirPerm = 0700
 
 var configTemplate *template.Template
 
@@ -61,7 +61,7 @@ func WriteConfigFile(configFilePath string, config *Config) {
 		panic(err)
 	}
 
-	cmtos.MustWriteFile(configFilePath, buffer.Bytes(), 0o644)
+	cmtos.MustWriteFile(configFilePath, buffer.Bytes(), 0644)
 }
 
 // Note: any changes to the comments/variables/mapstructure
@@ -89,7 +89,7 @@ proxy_app = "{{ .BaseConfig.ProxyApp }}"
 # A custom human readable name for this node
 moniker = "{{ .BaseConfig.Moniker }}"
 
-# Database backend: goleveldb | cleveldb | rocksdb | badgerdb
+# Database backend: goleveldb | cleveldb | boltdb | rocksdb | badgerdb
 # * goleveldb (github.com/syndtr/goleveldb - most popular implementation)
 #   - pure go
 #   - stable
@@ -97,6 +97,10 @@ moniker = "{{ .BaseConfig.Moniker }}"
 #   - fast
 #   - requires gcc
 #   - use cleveldb build tag (go build -tags cleveldb)
+# * boltdb (uses etcd's fork of bolt - github.com/etcd-io/bbolt)
+#   - EXPERIMENTAL
+#   - may be faster is some use-cases (random reads - indexer)
+#   - use boltdb build tag (go build -tags boltdb)
 # * rocksdb (uses github.com/tecbot/gorocksdb)
 #   - EXPERIMENTAL
 #   - requires gcc
@@ -232,11 +236,6 @@ experimental_close_on_slow_client = {{ .RPC.CloseOnSlowClient }}
 # See https://github.com/tendermint/tendermint/issues/3435
 timeout_broadcast_tx_commit = "{{ .RPC.TimeoutBroadcastTxCommit }}"
 
-# Maximum number of requests that can be sent in a batch
-# If the value is set to '0' (zero-value), then no maximum batch size will be
-# enforced for a JSON-RPC batch request.
-max_request_batch_size = {{ .RPC.MaxRequestBatchSize }}
-
 # Maximum size of request body, in bytes
 max_body_bytes = {{ .RPC.MaxBodyBytes }}
 
@@ -330,73 +329,6 @@ allow_duplicate_ip = {{ .P2P.AllowDuplicateIP }}
 handshake_timeout = "{{ .P2P.HandshakeTimeout }}"
 dial_timeout = "{{ .P2P.DialTimeout }}"
 
-# Experimental: configuration for go-libp2p
-[p2p.libp2p]
-
-# Enabled set true to use go-libp2p for networking instead of CometBFT's p2p.
-enabled = {{ .P2P.LibP2PConfig.Enabled }}
-
-# Bootstrap peers to connect to
-# format: { host, id, private (opt), persistent (opt), unconditional (opt) }
-{{- $bps := .P2P.LibP2PConfig.BootstrapPeers -}}
-{{- if eq (len $bps) 0 -}}
-bootstrap_peers = []
-{{ else }}
-bootstrap_peers = [{{ range $bps }}
-  {{ .ToTOMLInlineString }},
-{{- end }}
-]
-{{- end }}
-
-# Options for scaling concurrent p2p message queues.
-# Tune workers to keep the system near the ideal operating point:
-# enough concurrency for throughput while keeping processing latency low.
-[p2p.libp2p.scaler]
-
-# Min and max concurrent worker range.
-min_workers = {{ .P2P.LibP2PConfig.Scaler.MinWorkers }}
-max_workers = {{ .P2P.LibP2PConfig.Scaler.MaxWorkers }}
-
-# Target latency threshold:
-# scale up when observed latency is below this value, scale down when above it.
-threshold_latency = "{{ .P2P.LibP2PConfig.Scaler.ThresholdLatency }}"
-
-# Override a specific reactor (case-insensitive), for example:
-# [[p2p.libp2p.scaler.overrides]]
-# reactor = "BLOCKSYNC"
-# min_workers = 2
-# max_workers = 16
-# threshold_latency = "250ms"
-#
-# By default, MEMPOOL reactor is overridden to have increased throughput
-# If you want to disable this, explicitly set override to an empty list:
-# overrides = []
-{{- range .P2P.LibP2PConfig.Scaler.Overrides }}
-[[p2p.libp2p.scaler.overrides]]
-reactor = "{{ .Reactor }}"
-min_workers = {{ .MinWorkers }}
-max_workers = {{ .MaxWorkers }}
-threshold_latency = "{{ .ThresholdLatency }}"
-{{- end }}
-
-# Configuration for resource limits
-[p2p.libp2p.limits]
-
-# Resource management modes:
-# - disabled: no resource limits. Use only in trusted environments (e.g. local dev, testing).
-#   Disabling limits can expose the node to resource exhaustion from malicious peers.
-# - default: libp2p's built-in limits. Memory is 1/8th of total system RAM, capped at 128MB min
-#   and 1GB max. Suitable for most production deployments.
-# - custom: disable limits for app protocols but enforce max_peers and max_peer_streams.
-#   Use when you need tighter control over peer count and stream concurrency.
-mode = "{{ .P2P.LibP2PConfig.Limits.Mode }}"
-
-# Maximum number of peers (custom mode only)
-max_peers = {{ .P2P.LibP2PConfig.Limits.MaxPeers }}
-
-# Maximum number of concurrent streams per peer (custom mode only)
-max_peer_streams = {{ .P2P.LibP2PConfig.Limits.MaxPeerStreams }}
-
 #######################################################
 ###          Mempool Configuration Option          ###
 #######################################################
@@ -410,8 +342,7 @@ max_peer_streams = {{ .P2P.LibP2PConfig.Limits.MaxPeerStreams }}
 #  - "nop"   : nop-mempool (short for no operation; the ABCI app is responsible
 #  for storing, disseminating and proposing txs). "create_empty_blocks=false" is
 #  not supported.
-# - "app"    : app-side mempool (the ABCI app is responsible for mempool, comet only broadcasts txs).
-type = "{{ .Mempool.Type }}"
+type = "flood"
 
 # Recheck (default: true) defines whether CometBFT should recheck the
 # validity for all remaining transaction in the mempool after a block.
@@ -419,17 +350,6 @@ type = "{{ .Mempool.Type }}"
 # mempool may become invalid. If this does not apply to your application,
 # you can disable rechecking.
 recheck = {{ .Mempool.Recheck }}
-
-# recheck_timeout is the time the application has during the rechecking process
-# to return CheckTx responses, once all requests have been sent. Responses that
-# arrive after the timeout expires are discarded. It only applies to
-# non-local ABCI clients and when recheck is enabled.
-#
-# The ideal value will strongly depend on the application. It could roughly be estimated as the
-# average size of the mempool multiplied by the average time it takes the application to validate one
-# transaction. We consider that the ABCI application runs in the same location as the CometBFT binary
-# so that the recheck duration is not affected by network delays when making requests and receiving responses.
-recheck_timeout = "{{ .Mempool.RecheckTimeout }}"
 
 # Broadcast (default: true) defines whether the mempool should relay
 # transactions to other peers. Setting this to false will stop the mempool
@@ -484,17 +404,6 @@ max_batch_bytes = {{ .Mempool.MaxBatchBytes }}
 experimental_max_gossip_connections_to_persistent_peers = {{ .Mempool.ExperimentalMaxGossipConnectionsToPersistentPeers }}
 experimental_max_gossip_connections_to_non_persistent_peers = {{ .Mempool.ExperimentalMaxGossipConnectionsToNonPersistentPeers }}
 
-# App mempool only: size of LRU cache for seen transactions (deduplication).
-seen_cache_size = {{ .Mempool.SeenCacheSize }}
-# App mempool only: max bytes passed to ReapTxs (0 = no limit).
-reap_max_bytes = {{ .Mempool.ReapMaxBytes }}
-# App mempool only: max gas passed to ReapTxs (0 = no limit).
-reap_max_gas = {{ .Mempool.ReapMaxGas }}
-# App mempool only: interval between ReapTxs calls when streaming txs from app.
-reap_interval = "{{ .Mempool.ReapInterval }}"
-# App mempool only: delay after which a tx is forgotten for ABCI.CheckTx
-check_tx_retry_delay = "{{ .Mempool.CheckTxRetryDelay }}"
-
 #######################################################
 ###         State Sync Configuration Options        ###
 #######################################################
@@ -531,9 +440,6 @@ chunk_request_timeout = "{{ .StateSync.ChunkRequestTimeout }}"
 # The number of concurrent chunk fetchers to run (default: 1).
 chunk_fetchers = "{{ .StateSync.ChunkFetchers }}"
 
-# Maximum number of chunks allowed in a snapshot (default: 100000).
-max_snapshot_chunks = {{ .StateSync.MaxSnapshotChunks }}
-
 #######################################################
 ###       Block Sync Configuration Options          ###
 #######################################################
@@ -546,11 +452,6 @@ max_snapshot_chunks = {{ .StateSync.MaxSnapshotChunks }}
 #
 #   1) "v0" - the default block sync implementation
 version = "{{ .BlockSync.Version }}"
-
-# Experimental Adaptive sync (bool):
-#
-# Run both BLOCKSYNC and CONSENSUS for improved liveness, connectivity, and performance.
-adaptive_sync = {{ .BlockSync.AdaptiveSync }}
 
 #######################################################
 ###         Consensus Configuration Options         ###
@@ -592,9 +493,6 @@ create_empty_blocks_interval = "{{ .Consensus.CreateEmptyBlocksInterval }}"
 # Reactor sleep duration parameters
 peer_gossip_sleep_duration = "{{ .Consensus.PeerGossipSleepDuration }}"
 peer_query_maj23_sleep_duration = "{{ .Consensus.PeerQueryMaj23SleepDuration }}"
-
-# Maximum allowed difference between proposed block time and wall-clock time.
-block_time_tolerance = "{{ .Consensus.BlockTimeTolerance }}"
 
 #######################################################
 ###         Storage Configuration Options           ###

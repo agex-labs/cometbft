@@ -270,45 +270,27 @@ func TestConnectionSpeedForPeerReceivedFromSeed(t *testing.T) {
 	require.Nil(t, err)
 	defer os.RemoveAll(dir)
 
-	var id int
-	var knownAddrs []*p2p.NetAddress
+	// 1. create peer
+	peerSwitch := testCreateDefaultPeer(dir, 1)
+	require.Nil(t, peerSwitch.Start())
+	defer peerSwitch.Stop() //nolint:errcheck // ignore for tests
 
-	// 1. Create some peers
-	for id = 0; id < 3; id++ {
-		peer := testCreateDefaultPeer(dir, id)
-		require.NoError(t, peer.Start())
-		addr := peer.NetAddress()
-		defer peer.Stop() //nolint:errcheck // ignore for tests
-
-		knownAddrs = append(knownAddrs, addr)
-		t.Log("Created peer", id, addr)
-	}
-
-	// 2. Create seed node which knows about the previous peers
-	seed := testCreateSeed(dir, id, knownAddrs, knownAddrs)
-	require.NoError(t, seed.Start())
+	// 2. Create seed which knows about the peer
+	peerAddr := peerSwitch.NetAddress()
+	seed := testCreateSeed(dir, 2, []*p2p.NetAddress{peerAddr}, []*p2p.NetAddress{peerAddr})
+	require.Nil(t, seed.Start())
 	defer seed.Stop() //nolint:errcheck // ignore for tests
-	t.Log("Created seed", id, seed.NetAddress())
 
-	// 3. Create a node with only seed configured.
-	id++
-	node := testCreatePeerWithSeed(dir, id, seed)
-	require.NoError(t, node.Start())
-	defer node.Stop() //nolint:errcheck // ignore for tests
-	t.Log("Created node", id, node.NetAddress())
+	// 3. create another peer with only seed configured.
+	secondPeer := testCreatePeerWithSeed(dir, 3, seed)
+	require.Nil(t, secondPeer.Start())
+	defer secondPeer.Stop() //nolint:errcheck // ignore for tests
 
-	// 4. Check that the node connects to seed immediately
-	assertPeersWithTimeout(t, []*p2p.Switch{node}, 10*time.Millisecond, 3*time.Second, 1)
+	// 4. check that the second peer connects to seed immediately
+	assertPeersWithTimeout(t, []*p2p.Switch{secondPeer}, 10*time.Millisecond, 3*time.Second, 1)
 
-	// 5. Check that the node connects to the peers reported by the seed node
-	assertPeersWithTimeout(t, []*p2p.Switch{node}, 10*time.Millisecond, 1*time.Second, 2)
-
-	// 6. Assert that the configured maximum number of inbound/outbound peers
-	// are respected, see https://github.com/cometbft/cometbft/issues/486
-	outbound, inbound, dialing := node.NumPeers()
-	assert.LessOrEqual(t, inbound, cfg.MaxNumInboundPeers)
-	assert.LessOrEqual(t, outbound, cfg.MaxNumOutboundPeers)
-	assert.LessOrEqual(t, dialing, cfg.MaxNumOutboundPeers+cfg.MaxNumInboundPeers-outbound-inbound)
+	// 5. check that the second peer connects to the first peer immediately
+	assertPeersWithTimeout(t, []*p2p.Switch{secondPeer}, 10*time.Millisecond, 1*time.Second, 2)
 }
 
 func TestPEXReactorSeedMode(t *testing.T) {
@@ -480,7 +462,7 @@ func TestPEXReactorSeedModeFlushStop(t *testing.T) {
 
 	// by now the FlushStop should have happened. Try stopping the peer.
 	// it should be safe to do this.
-	peers := switches[0].Peers().Copy()
+	peers := switches[0].Peers().List()
 	for _, peer := range peers {
 		err := peer.Stop()
 		require.NoError(t, err)
@@ -560,9 +542,8 @@ func assertPeersWithTimeout(
 ) {
 	var (
 		ticker    = time.NewTicker(checkPeriod)
-		timeoutCh = time.After(timeout)
+		remaining = timeout
 	)
-	defer ticker.Stop()
 
 	for {
 		select {
@@ -576,10 +557,14 @@ func assertPeersWithTimeout(
 					break
 				}
 			}
+			remaining -= checkPeriod
+			if remaining < 0 {
+				remaining = 0
+			}
 			if allGood {
 				return
 			}
-		case <-timeoutCh:
+		case <-time.After(remaining):
 			numPeersStr := ""
 			for i, s := range switches {
 				outbound, inbound, _ := s.NumPeers()
@@ -601,14 +586,16 @@ func testCreatePeerWithConfig(dir string, id int, config *ReactorConfig) *p2p.Sw
 		id,
 		func(i int, sw *p2p.Switch) *p2p.Switch {
 			book := NewAddrBook(filepath.Join(dir, fmt.Sprintf("addrbook%d.json", id)), false)
-			book.SetLogger(log.TestingLogger().With("book", id))
+			book.SetLogger(log.TestingLogger())
 			sw.SetAddrBook(book)
+
+			sw.SetLogger(log.TestingLogger())
 
 			r := NewReactor(
 				book,
 				config,
 			)
-			r.SetLogger(log.TestingLogger().With("pex", id))
+			r.SetLogger(log.TestingLogger())
 			sw.AddReactor("pex", r)
 			return sw
 		},
@@ -705,6 +692,7 @@ func TestPexVectors(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 
 		w := tc.msg.(p2p.Wrapper).Wrap()
 		bz, err := proto.Marshal(w)

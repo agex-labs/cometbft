@@ -53,19 +53,19 @@ func (c *LRUTxCache) GetList() *list.List {
 	return c.list
 }
 
-// Reset resets the cache to an empty state.
 func (c *LRUTxCache) Reset() {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
-	clear(c.cacheMap)
+	c.cacheMap = make(map[types.TxKey]*list.Element, c.size)
 	c.list.Init()
 }
 
 func (c *LRUTxCache) Push(tx types.Tx) bool {
-	key := tx.Key()
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+
+	key := tx.Key()
 
 	moved, ok := c.cacheMap[key]
 	if ok {
@@ -89,12 +89,14 @@ func (c *LRUTxCache) Push(tx types.Tx) bool {
 }
 
 func (c *LRUTxCache) Remove(tx types.Tx) {
-	key := tx.Key()
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
-	if e, ok := c.cacheMap[key]; ok {
-		delete(c.cacheMap, key)
+	key := tx.Key()
+	e := c.cacheMap[key]
+	delete(c.cacheMap, key)
+
+	if e != nil {
 		c.list.Remove(e)
 	}
 }

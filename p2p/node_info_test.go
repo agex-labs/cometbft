@@ -9,6 +9,7 @@ import (
 )
 
 func TestNodeInfoValidate(t *testing.T) {
+
 	// empty fails
 	ni := DefaultNodeInfo{}
 	assert.Error(t, ni.Validate())
@@ -84,9 +85,11 @@ func TestNodeInfoValidate(t *testing.T) {
 			assert.NoError(t, err, tc.testName)
 		}
 	}
+
 }
 
 func TestNodeInfoCompatible(t *testing.T) {
+
 	nodeKey1 := NodeKey{PrivKey: ed25519.GenPrivKey()}
 	nodeKey2 := NodeKey{PrivKey: ed25519.GenPrivKey()}
 	name := "testing"

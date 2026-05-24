@@ -41,10 +41,8 @@ func calcABCIResponsesKey(height int64) []byte {
 
 //----------------------
 
-var (
-	lastABCIResponseKey    = []byte("lastABCIResponseKey")
-	offlineStateSyncHeight = []byte("offlineStateSyncHeightKey")
-)
+var lastABCIResponseKey = []byte("lastABCIResponseKey")
+var offlineStateSyncHeight = []byte("offlineStateSyncHeightKey")
 
 //go:generate ../scripts/mockery_generate.sh Store
 
@@ -65,7 +63,7 @@ type Store interface {
 	LoadValidators(int64) (*types.ValidatorSet, error)
 	// LoadFinalizeBlockResponse loads the abciResponse for a given height
 	LoadFinalizeBlockResponse(int64) (*abci.ResponseFinalizeBlock, error)
-	// LoadLastFinalizeBlockResponse loads the last abciResponse for a given height
+	// LoadLastABCIResponse loads the last abciResponse for a given height
 	LoadLastFinalizeBlockResponse(int64) (*abci.ResponseFinalizeBlock, error)
 	// LoadConsensusParams loads the consensus params for a given height
 	LoadConsensusParams(int64) (types.ConsensusParams, error)
@@ -407,7 +405,7 @@ func (store dbStore) PruneStates(from int64, to int64, evidenceThresholdHeight i
 //------------------------------------------------------------------------
 
 // TxResultsHash returns the root hash of a Merkle tree of
-// ExecTxResults responses (see ABCIResults.Hash)
+// ExecTxResulst responses (see ABCIResults.Hash)
 //
 // See merkle.SimpleHashFromByteSlices
 func TxResultsHash(txResults []*abci.ExecTxResult) []byte {
@@ -432,21 +430,15 @@ func (store dbStore) LoadFinalizeBlockResponse(height int64) (*abci.ResponseFina
 
 	resp := new(abci.ResponseFinalizeBlock)
 	err = resp.Unmarshal(buf)
-	// Check for an error or if the resp.AppHash is nil if so
-	// this means the unmarshalling should be a LegacyABCIResponses
-	// Depending on a source message content (serialized as ABCIResponses)
-	// there are instances where it can be deserialized as a FinalizeBlockResponse
-	// without causing an error. But the values will not be deserialized properly
-	// and, it will contain zero values, and one of them is an AppHash == nil
-	// This can be verified in the /state/compatibility_test.go file
-	if err != nil || resp.AppHash == nil {
+	if err != nil {
 		// The data might be of the legacy ABCI response type, so
 		// we try to unmarshal that
 		legacyResp := new(cmtstate.LegacyABCIResponses)
-		if err := legacyResp.Unmarshal(buf); err != nil {
-			// only return an error, this method is only invoked through the `/block_results` not for state logic and
-			// some tests, so no need to exit cometbft if there's an error, just return it.
-			return nil, ErrABCIResponseCorruptedOrSpecChangeForHeight{Height: height, Err: err}
+		rerr := legacyResp.Unmarshal(buf)
+		if rerr != nil {
+			// DATA HAS BEEN CORRUPTED OR THE SPEC HAS CHANGED
+			cmtos.Exit(fmt.Sprintf(`LoadFinalizeBlockResponse: Data has been corrupted or its spec has
+					changed: %v\n`, err))
 		}
 		// The state store contains the old format. Migrate to
 		// the new ResponseFinalizeBlock format. Note that the
@@ -459,7 +451,7 @@ func (store dbStore) LoadFinalizeBlockResponse(height int64) (*abci.ResponseFina
 	return resp, nil
 }
 
-// LoadLastFinalizeBlockResponse loads the FinalizeBlockResponses from the most recent height.
+// LoadLastFinalizeBlockResponses loads the FinalizeBlockResponses from the most recent height.
 // The height parameter is used to ensure that the response corresponds to the latest height.
 // If not, an error is returned.
 //
@@ -733,10 +725,12 @@ func (store dbStore) SetOfflineStateSyncHeight(height int64) error {
 		return err
 	}
 	return nil
+
 }
 
 // Gets the height at which the store is bootstrapped after out of band statesync
 func (store dbStore) GetOfflineStateSyncHeight() (int64, error) {
+
 	buf, err := store.db.Get(offlineStateSyncHeight)
 	if err != nil {
 		return 0, err
@@ -757,55 +751,24 @@ func (store dbStore) Close() error {
 	return store.db.Close()
 }
 
+func min(a int64, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // responseFinalizeBlockFromLegacy is a convenience function that takes the old abci responses and morphs
 // it to the finalize block response. Note that the app hash is missing
 func responseFinalizeBlockFromLegacy(legacyResp *cmtstate.LegacyABCIResponses) *abci.ResponseFinalizeBlock {
-	var response abci.ResponseFinalizeBlock
-	events := make([]abci.Event, 0)
-
-	if legacyResp.DeliverTxs != nil {
-		response.TxResults = legacyResp.DeliverTxs
+	return &abci.ResponseFinalizeBlock{
+		TxResults:             legacyResp.DeliverTxs,
+		ValidatorUpdates:      legacyResp.EndBlock.ValidatorUpdates,
+		ConsensusParamUpdates: legacyResp.EndBlock.ConsensusParamUpdates,
+		Events:                append(legacyResp.BeginBlock.Events, legacyResp.EndBlock.Events...),
+		// NOTE: AppHash is missing in the response but will
+		// be caught and filled in consensus/replay.go
 	}
-
-	// Check for begin block and end block and only append events or assign values if they are not nil
-	if legacyResp.BeginBlock != nil {
-		if legacyResp.BeginBlock.Events != nil {
-			// Add BeginBlock attribute to BeginBlock events
-			for idx := range legacyResp.BeginBlock.Events {
-				legacyResp.BeginBlock.Events[idx].Attributes = append(legacyResp.BeginBlock.Events[idx].Attributes, abci.EventAttribute{
-					Key:   "mode",
-					Value: "BeginBlock",
-					Index: false,
-				})
-			}
-			events = append(events, legacyResp.BeginBlock.Events...)
-		}
-	}
-	if legacyResp.EndBlock != nil {
-		if legacyResp.EndBlock.ValidatorUpdates != nil {
-			response.ValidatorUpdates = legacyResp.EndBlock.ValidatorUpdates
-		}
-		if legacyResp.EndBlock.ConsensusParamUpdates != nil {
-			response.ConsensusParamUpdates = legacyResp.EndBlock.ConsensusParamUpdates
-		}
-		if legacyResp.EndBlock.Events != nil {
-			// Add EndBlock attribute to BeginBlock events
-			for idx := range legacyResp.EndBlock.Events {
-				legacyResp.EndBlock.Events[idx].Attributes = append(legacyResp.EndBlock.Events[idx].Attributes, abci.EventAttribute{
-					Key:   "mode",
-					Value: "EndBlock",
-					Index: false,
-				})
-			}
-			events = append(events, legacyResp.EndBlock.Events...)
-		}
-	}
-
-	response.Events = events
-
-	// NOTE: AppHash is missing in the response but will
-	// be caught and filled in consensus/replay.go
-	return &response
 }
 
 func int64FromBytes(bz []byte) int64 {

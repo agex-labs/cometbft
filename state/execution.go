@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -41,24 +40,9 @@ type BlockExecutor struct {
 	mempool mempool.Mempool
 	evpool  EvidencePool
 
-	// 1-element cache of validated blocks
-	lastValidatedBlock atomic.Pointer[types.Block]
-
-	// 1-element cache: validator set loaded for the current block cycle.
-	// The stored ValidatorSet is read-only; callers must not mutate it.
-	lastLoadedValidators atomic.Pointer[cachedValidators]
-
 	logger log.Logger
 
 	metrics *Metrics
-
-	// blockTimeTolerance is the maximum allowed difference between proposed block time and wall clock.
-	blockTimeTolerance time.Duration
-}
-
-type cachedValidators struct {
-	height int64
-	valSet *types.ValidatorSet
 }
 
 type BlockExecutorOption func(executor *BlockExecutor)
@@ -66,12 +50,6 @@ type BlockExecutorOption func(executor *BlockExecutor)
 func BlockExecutorWithMetrics(metrics *Metrics) BlockExecutorOption {
 	return func(blockExec *BlockExecutor) {
 		blockExec.metrics = metrics
-	}
-}
-
-func BlockExecutorWithBlockTimeTolerance(d time.Duration) BlockExecutorOption {
-	return func(blockExec *BlockExecutor) {
-		blockExec.blockTimeTolerance = d
 	}
 }
 
@@ -127,6 +105,7 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 	lastExtCommit *types.ExtendedCommit,
 	proposerAddr []byte,
 ) (*types.Block, error) {
+
 	maxBytes := state.ConsensusParams.Block.MaxBytes
 	emptyMaxBytes := maxBytes == -1
 	if emptyMaxBytes {
@@ -146,16 +125,13 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 
 	txs := blockExec.mempool.ReapMaxBytesMaxGas(maxReapBytes, maxGas)
 	commit := lastExtCommit.ToCommit()
-	block, err := state.MakeBlock(height, txs, commit, evidence, proposerAddr)
-	if err != nil {
-		return nil, err
-	}
+	block := state.MakeBlock(height, txs, commit, evidence, proposerAddr)
 	rpp, err := blockExec.proxyApp.PrepareProposal(
 		ctx,
 		&abci.RequestPrepareProposal{
 			MaxTxBytes:         maxDataBytes,
 			Txs:                block.Txs.ToSliceOfBytes(),
-			LocalLastCommit:    blockExec.buildExtendedCommitInfo(lastExtCommit, state.InitialHeight, state.ConsensusParams.ABCI),
+			LocalLastCommit:    buildExtendedCommitInfoFromStore(lastExtCommit, blockExec.store, state.InitialHeight, state.ConsensusParams.ABCI),
 			Misbehavior:        block.Evidence.Evidence.ToABCI(),
 			Height:             block.Height,
 			Time:               block.Time,
@@ -180,7 +156,7 @@ func (blockExec *BlockExecutor) CreateProposalBlock(
 		return nil, err
 	}
 
-	return state.MakeBlock(height, txl, commit, evidence, proposerAddr)
+	return state.MakeBlock(height, txl, commit, evidence, proposerAddr), nil
 }
 
 func (blockExec *BlockExecutor) ProcessProposal(
@@ -189,10 +165,10 @@ func (blockExec *BlockExecutor) ProcessProposal(
 ) (bool, error) {
 	resp, err := blockExec.proxyApp.ProcessProposal(context.TODO(), &abci.RequestProcessProposal{
 		Hash:               block.Header.Hash(),
-		Height:             block.Height,
-		Time:               block.Time,
-		Txs:                block.Txs.ToSliceOfBytes(),
-		ProposedLastCommit: blockExec.buildLastCommitInfo(block, state.InitialHeight),
+		Height:             block.Header.Height,
+		Time:               block.Header.Time,
+		Txs:                block.Data.Txs.ToSliceOfBytes(),
+		ProposedLastCommit: buildLastCommitInfoFromStore(block, blockExec.store, state.InitialHeight),
 		Misbehavior:        block.Evidence.Evidence.ToABCI(),
 		ProposerAddress:    block.ProposerAddress,
 		NextValidatorsHash: block.NextValidatorsHash,
@@ -212,50 +188,11 @@ func (blockExec *BlockExecutor) ProcessProposal(
 // Validation does not mutate state, but does require historical information from the stateDB,
 // ie. to verify evidence from a validator at an old height.
 func (blockExec *BlockExecutor) ValidateBlock(state State, block *types.Block) error {
-	return blockExec.validateBlockAndCheckEvidence(state, block)
-}
-
-// ValidateBlockSkipLastCommit validates the same as blockexec.ValidateBlock
-// however it performs no validation of the block's LastCommit.
-//
-// This should only be used if you know that the LastCommit has already been validated elsewhere.
-func (blockExec *BlockExecutor) ValidateBlockSkipLastCommit(state State, block *types.Block) error {
-	return blockExec.validateBlockAndCheckEvidence(state, block, withSkipLastCommit)
-}
-
-func (blockExec *BlockExecutor) validateBlockAndCheckEvidence(state State, block *types.Block, opts ...func(*blockValidationOptions)) error {
-	lastValidated := blockExec.GetLastValidatedBlock()
-
-	expectedHeight := state.LastBlockHeight + 1
-	if state.LastBlockHeight == 0 {
-		expectedHeight = state.InitialHeight
+	err := validateBlock(state, block)
+	if err != nil {
+		return err
 	}
-
-	// safe to call with nil
-	if !lastValidated.HashesTo(block.Hash()) || block.Height != expectedHeight {
-		// always use blocktime tolerance set on the struct
-		if err := validateBlock(state, block, append(opts, blockExec.withBlockTimeTolerance)...); err != nil {
-			return err
-		}
-		blockExec.setLastValidatedBlock(lastValidated, block)
-	}
-
 	return blockExec.evpool.CheckEvidence(block.Evidence.Evidence)
-}
-
-func (blockExec *BlockExecutor) withBlockTimeTolerance(opts *blockValidationOptions) {
-	opts.blockTimeTolerance = blockExec.blockTimeTolerance
-}
-
-func withSkipLastCommit(opts *blockValidationOptions) {
-	opts.skipLastCommitVerification = true
-}
-
-// ApplyVerifiedBlock does the same as `ApplyBlock`, but skips verification.
-func (blockExec *BlockExecutor) ApplyVerifiedBlock(
-	state State, blockID types.BlockID, block *types.Block,
-) (State, error) {
-	return blockExec.applyBlock(state, blockID, block)
 }
 
 // ApplyBlock validates the block against the state, executes it against the app,
@@ -264,28 +201,27 @@ func (blockExec *BlockExecutor) ApplyVerifiedBlock(
 // It's the only function that needs to be called
 // from outside this package to process and commit an entire block.
 // It takes a blockID to avoid recomputing the parts hash.
+// ApplyBlock locks the mempool, which effectively locks the mempool for BeginBlock,
+// DeliverTx, EndBlock, and Commit.
 func (blockExec *BlockExecutor) ApplyBlock(
 	state State, blockID types.BlockID, block *types.Block,
 ) (State, error) {
-	lastValidated := blockExec.GetLastValidatedBlock()
+	// Lock the mempool.
+	blockExec.mempool.Lock()
+	defer blockExec.mempool.Unlock()
 
-	expectedHeight := state.LastBlockHeight + 1
-	if state.LastBlockHeight == 0 {
-		expectedHeight = state.InitialHeight
+	// while mempool is Locked, flush to ensure all async requests have completed
+	// in the ABCI app before Commit.
+	err := blockExec.mempool.FlushAppConn()
+	if err != nil {
+		blockExec.logger.Error("client error during mempool.FlushAppConn", "err", err)
+		return state, err
 	}
 
-	// safe to call with nil
-	if !lastValidated.HashesTo(block.Hash()) || block.Height != expectedHeight {
-		if err := validateBlock(state, block, blockExec.withBlockTimeTolerance); err != nil {
-			return state, ErrInvalidBlock(err)
-		}
-		blockExec.setLastValidatedBlock(lastValidated, block)
+	if err := validateBlock(state, block); err != nil {
+		return state, ErrInvalidBlock(err)
 	}
 
-	return blockExec.applyBlock(state, blockID, block)
-}
-
-func (blockExec *BlockExecutor) applyBlock(state State, blockID types.BlockID, block *types.Block) (State, error) {
 	startTime := time.Now().UnixNano()
 	abciResponse, err := blockExec.proxyApp.FinalizeBlock(context.TODO(), &abci.RequestFinalizeBlock{
 		Hash:               block.Hash(),
@@ -293,7 +229,7 @@ func (blockExec *BlockExecutor) applyBlock(state State, blockID types.BlockID, b
 		ProposerAddress:    block.ProposerAddress,
 		Height:             block.Height,
 		Time:               block.Time,
-		DecidedLastCommit:  blockExec.buildLastCommitInfo(block, state.InitialHeight),
+		DecidedLastCommit:  buildLastCommitInfoFromStore(block, blockExec.store, state.InitialHeight),
 		Misbehavior:        block.Evidence.Evidence.ToABCI(),
 		Txs:                block.Txs.ToSliceOfBytes(),
 	})
@@ -313,8 +249,8 @@ func (blockExec *BlockExecutor) applyBlock(state State, blockID types.BlockID, b
 	)
 
 	// Assert that the application correctly returned tx results for each of the transactions provided in the block
-	if len(block.Txs) != len(abciResponse.TxResults) {
-		return state, fmt.Errorf("expected tx results length to match size of transactions in block. Expected %d, got %d", len(block.Txs), len(abciResponse.TxResults))
+	if len(block.Data.Txs) != len(abciResponse.TxResults) {
+		return state, fmt.Errorf("expected tx results length to match size of transactions in block. Expected %d, got %d", len(block.Data.Txs), len(abciResponse.TxResults))
 	}
 
 	blockExec.logger.Info("executed block", "height", block.Height, "app_hash", fmt.Sprintf("%X", abciResponse.AppHash))
@@ -406,7 +342,7 @@ func (blockExec *BlockExecutor) ExtendVote(
 		Height:             vote.Height,
 		Time:               block.Time,
 		Txs:                block.Txs.ToSliceOfBytes(),
-		ProposedLastCommit: blockExec.buildLastCommitInfo(block, state.InitialHeight),
+		ProposedLastCommit: buildLastCommitInfoFromStore(block, blockExec.store, state.InitialHeight),
 		Misbehavior:        block.Evidence.Evidence.ToABCI(),
 		NextValidatorsHash: block.NextValidatorsHash,
 		ProposerAddress:    block.ProposerAddress,
@@ -441,38 +377,23 @@ func (blockExec *BlockExecutor) VerifyVoteExtension(ctx context.Context, vote *t
 	return nil
 }
 
-// Commit locks the mempool, runs the ABCI Commit message, and asynchronously starts updating the
+// Commit locks the mempool, runs the ABCI Commit message, and updates the
 // mempool.
-// Commit returns the result of calling abci.Commit which is the height to retain (if any)).
+// It returns the result of calling abci.Commit which is the height to retain (if any)).
 // The application is expected to have persisted its state (if any) before returning
 // from the ABCI Commit call. This is the only place where the application should
 // persist its state.
 // The Mempool must be locked during commit and update because state is
 // typically reset on Commit and old txs must be replayed against committed
 // state before new txs are run in the mempool, lest they be invalid.
-// The mempool is unlocked when the Update routine completes, which is
-// asynchronous from Commit.
 func (blockExec *BlockExecutor) Commit(
 	state State,
 	block *types.Block,
 	abciResponse *abci.ResponseFinalizeBlock,
 ) (int64, error) {
-	blockExec.mempool.Lock()
-	unlockMempool := func() { blockExec.mempool.Unlock() }
-
-	// while mempool is Locked, flush to ensure all async requests have completed
-	// in the ABCI app before Commit.
-	err := blockExec.mempool.FlushAppConn()
-	if err != nil {
-		unlockMempool()
-		blockExec.logger.Error("client error during mempool.FlushAppConn, flushing mempool", "err", err)
-		return 0, err
-	}
-
 	// Commit block, get hash back
 	res, err := blockExec.proxyApp.Commit(context.TODO())
 	if err != nil {
-		unlockMempool()
 		blockExec.logger.Error("client error during proxyAppConn.CommitSync", "err", err)
 		return 0, err
 	}
@@ -485,54 +406,16 @@ func (blockExec *BlockExecutor) Commit(
 	)
 
 	// Update mempool.
-	go blockExec.asyncUpdateMempool(unlockMempool, block, state.Copy(), abciResponse)
-
-	return res.RetainHeight, nil
-}
-
-// updates the mempool with the latest state asynchronously.
-func (blockExec *BlockExecutor) asyncUpdateMempool(
-	unlockMempool func(),
-	block *types.Block,
-	state State,
-	abciResponse *abci.ResponseFinalizeBlock,
-) {
-	defer unlockMempool()
-
-	err := blockExec.mempool.Update(
+	err = blockExec.mempool.Update(
 		block.Height,
+		block.Time,
 		block.Txs,
 		abciResponse.TxResults,
 		TxPreCheck(state),
 		TxPostCheck(state),
 	)
-	if err != nil {
-		// We panic in this case, out of legacy behavior. Before we made the mempool
-		// update complete asynchronously from Commit, we would panic if the mempool
-		// update failed. This is because we panic on any error within commit.
-		// We should consider changing this behavior in the future, as there is no
-		// need to panic if the mempool update failed. The most severe thing we
-		// would need to do is dump the mempool and restart it.
-		panic(fmt.Sprintf("client error during mempool.Update; error %v", err))
-	}
-}
 
-func (blockExec *BlockExecutor) GetLastValidatedBlock() *types.Block {
-	return blockExec.lastValidatedBlock.Load()
-}
-
-func (blockExec *BlockExecutor) setLastValidatedBlock(old, new *types.Block) {
-	switch {
-	case old == nil:
-		// first validation
-		blockExec.lastValidatedBlock.Store(new)
-	case new.Height <= old.Height:
-		// already validated. this might happen if adaptiveSync is enabled
-		// and consensus tries to validate an older block. worst case we would do an extra validation.
-		return
-	default:
-		blockExec.lastValidatedBlock.Store(new)
-	}
+	return res.RetainHeight, err
 }
 
 //---------------------------------------------------------
@@ -551,40 +434,6 @@ func buildLastCommitInfoFromStore(block *types.Block, store Store, initialHeight
 	}
 
 	return BuildLastCommitInfo(block, lastValSet, initialHeight)
-}
-
-func (blockExec *BlockExecutor) loadValidatorsCached(height int64) (*types.ValidatorSet, error) {
-	if entry := blockExec.lastLoadedValidators.Load(); entry != nil && entry.height == height {
-		return entry.valSet, nil
-	}
-	valSet, err := blockExec.store.LoadValidators(height)
-	if err != nil {
-		return nil, err
-	}
-	blockExec.lastLoadedValidators.Store(&cachedValidators{height: height, valSet: valSet})
-	return valSet, nil
-}
-
-func (blockExec *BlockExecutor) buildLastCommitInfo(block *types.Block, initialHeight int64) abci.CommitInfo {
-	if block.Height == initialHeight {
-		return abci.CommitInfo{}
-	}
-	lastValSet, err := blockExec.loadValidatorsCached(block.Height - 1)
-	if err != nil {
-		panic(fmt.Errorf("failed to load validator set at height %d: %w", block.Height-1, err))
-	}
-	return BuildLastCommitInfo(block, lastValSet, initialHeight)
-}
-
-func (blockExec *BlockExecutor) buildExtendedCommitInfo(ec *types.ExtendedCommit, initialHeight int64, ap types.ABCIParams) abci.ExtendedCommitInfo {
-	if ec.Height < initialHeight {
-		return abci.ExtendedCommitInfo{}
-	}
-	valSet, err := blockExec.loadValidatorsCached(ec.Height)
-	if err != nil {
-		panic(fmt.Errorf("failed to load validator set at height %d, initial height %d: %w", ec.Height, initialHeight, err))
-	}
-	return BuildExtendedCommitInfo(ec, valSet, initialHeight, ap)
 }
 
 // BuildLastCommitInfo builds a CommitInfo from the given block and validator set.
@@ -626,9 +475,32 @@ func BuildLastCommitInfo(block *types.Block, lastValSet *types.ValidatorSet, ini
 	}
 }
 
+// buildExtendedCommitInfoFromStore populates an ABCI extended commit from the
+// corresponding CometBFT extended commit ec, using the stored validator set
+// from ec.  It requires ec to include the original precommit votes along with
+// the vote extensions from the last commit.
+//
+// For heights below the initial height, for which we do not have the required
+// data, it returns an empty record.
+//
+// Assumes that the commit signatures are sorted according to validator index.
+func buildExtendedCommitInfoFromStore(ec *types.ExtendedCommit, store Store, initialHeight int64, ap types.ABCIParams) abci.ExtendedCommitInfo {
+	if ec.Height < initialHeight {
+		// There are no extended commits for heights below the initial height.
+		return abci.ExtendedCommitInfo{}
+	}
+
+	valSet, err := store.LoadValidators(ec.Height)
+	if err != nil {
+		panic(fmt.Errorf("failed to load validator set at height %d, initial height %d: %w", ec.Height, initialHeight, err))
+	}
+
+	return BuildExtendedCommitInfo(ec, valSet, initialHeight, ap)
+}
+
 // BuildExtendedCommitInfo builds an ExtendedCommitInfo from the given block and validator set.
 // If you want to load the validator set from the store instead of providing it,
-// use blockExec.buildExtendedCommitInfo.
+// use buildExtendedCommitInfoFromStore.
 func BuildExtendedCommitInfo(ec *types.ExtendedCommit, valSet *types.ValidatorSet, initialHeight int64, ap types.ABCIParams) abci.ExtendedCommitInfo {
 	if ec.Height < initialHeight {
 		// There are no extended commits for heights below the initial height.
@@ -685,8 +557,7 @@ func BuildExtendedCommitInfo(ec *types.ExtendedCommit, valSet *types.ValidatorSe
 }
 
 func validateValidatorUpdates(abciUpdates []abci.ValidatorUpdate,
-	params types.ValidatorParams,
-) error {
+	params types.ValidatorParams) error {
 	for _, valUpdate := range abciUpdates {
 		if valUpdate.GetPower() < 0 {
 			return fmt.Errorf("voting power can't be negative %v", valUpdate)
@@ -718,6 +589,7 @@ func updateState(
 	abciResponse *abci.ResponseFinalizeBlock,
 	validatorUpdates []*types.Validator,
 ) (State, error) {
+
 	// Copy the valset so we can apply changes from EndBlock
 	// and update s.LastValidators and s.Validators.
 	nValSet := state.NextValidators.Copy()
@@ -824,7 +696,7 @@ func fireEvents(
 		}
 	}
 
-	for i, tx := range block.Txs {
+	for i, tx := range block.Data.Txs {
 		if err := eventBus.PublishEventTx(types.EventDataTx{TxResult: abci.TxResult{
 			Height: block.Height,
 			Index:  uint32(i),
@@ -848,8 +720,6 @@ func fireEvents(
 
 // ExecCommitBlock executes and commits a block on the proxyApp without validating or mutating the state.
 // It returns the application root hash (result of abci.Commit).
-// Note: this function does not use BlockExecutor's validator cache; it is only called from the
-// replay path where no BlockExecutor is available.
 func ExecCommitBlock(
 	appConnConsensus proxy.AppConnConsensus,
 	block *types.Block,
@@ -875,8 +745,8 @@ func ExecCommitBlock(
 	}
 
 	// Assert that the application correctly returned tx results for each of the transactions provided in the block
-	if len(block.Txs) != len(resp.TxResults) {
-		return nil, fmt.Errorf("expected tx results length to match size of transactions in block. Expected %d, got %d", len(block.Txs), len(resp.TxResults))
+	if len(block.Data.Txs) != len(resp.TxResults) {
+		return nil, fmt.Errorf("expected tx results length to match size of transactions in block. Expected %d, got %d", len(block.Data.Txs), len(resp.TxResults))
 	}
 
 	logger.Info("executed block", "height", block.Height, "app_hash", fmt.Sprintf("%X", resp.AppHash))

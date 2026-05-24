@@ -8,7 +8,6 @@ import (
 
 	cstypes "github.com/cometbft/cometbft/consensus/types"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
-	types "github.com/cometbft/cometbft/types"
 )
 
 const (
@@ -81,41 +80,23 @@ type Metrics struct {
 	// was relevant to the block the node is trying to gather or not.
 	BlockGossipPartsReceived metrics.Counter `metrics_labels:"matches_current"`
 
-	// QuorumPrevoteMessageDelay is the interval in seconds between the proposal
+	// QuroumPrevoteMessageDelay is the interval in seconds between the proposal
 	// timestamp and the timestamp of the earliest prevote that achieved a quorum
 	// during the prevote step.
 	//
 	// To compute it, sum the voting power over each prevote received, in increasing
 	// order of timestamp. The timestamp of the first prevote to increase the sum to
 	// be above 2/3 of the total voting power of the network defines the endpoint
-	// of the interval. Subtract the proposal timestamp from this endpoint
+	// the endpoint of the interval. Subtract the proposal timestamp from this endpoint
 	// to obtain the quorum delay.
 	//metrics:Interval in seconds between the proposal timestamp and the timestamp of the earliest prevote that achieved a quorum.
 	QuorumPrevoteDelay metrics.Gauge `metrics_labels:"proposer_address"`
 
-	// QuorumPrecommitDelay is the interval in seconds between the proposal
-	// timestamp and the timestamp of the earliest precommit that achieved a quorum
-	// during the precommit step.
-	//
-	// To compute it, sum the voting power over each precommit received, in increasing
-	// order of timestamp. The timestamp of the first precommit to increase the sum to
-	// be above 2/3 of the total voting power of the network defines the endpoint
-	// the endpoint of the interval. Subtract the proposal timestamp from this endpoint
-	// to obtain the quorum delay.
-	//metrics:Interval in seconds between the proposal timestamp and the timestamp of the earliest precommit that achieved a quorum.
-	QuorumPrecommitDelay metrics.Gauge `metrics_labels:"proposer_address"`
-
 	// FullPrevoteDelay is the interval in seconds between the proposal
 	// timestamp and the timestamp of the latest prevote in a round where 100%
 	// of the voting power on the network issued prevotes.
-	// metrics:Interval in seconds between the proposal timestamp and the timestamp of the latest prevote in a round where all validators voted.
+	//metrics:Interval in seconds between the proposal timestamp and the timestamp of the latest prevote in a round where all validators voted.
 	FullPrevoteDelay metrics.Gauge `metrics_labels:"proposer_address"`
-
-	// PrecommitsCounted is the number of precommit votes counted after the timeout commit period has ended.
-	PrecommitsCounted metrics.Gauge
-
-	// PrecommitsStakingPercentage is the voting power percentage of precommit votes once the timeout commit period has ended.
-	PrecommitsStakingPercentage metrics.Gauge
 
 	// VoteExtensionReceiveCount is the number of vote extensions received by this
 	// node. The metric is annotated by the status of the vote extension from the
@@ -143,20 +124,6 @@ type Metrics struct {
 	// correspond to earlier heights and rounds than this node is currently
 	// in.
 	LateVotes metrics.Counter `metrics_labels:"vote_type"`
-
-	// PeerHeight is the consensus reactor's view of what height their peers are currently on.
-	// It is reported with a separate tag for every peer we are connected to, and updated when their height updates
-	// in our consensus state.
-	PeerHeight metrics.Gauge `metrics_labels:"peer_id"`
-
-	// RoundIncrementTotal is the number of times that the consensus reactor
-	// has incremented above the initial round in a step.
-	RoundIncrementTotal metrics.Counter `metrics_labels:"step"`
-}
-
-func (m *Metrics) MarkRoundIncremented(step cstypes.RoundStepType) {
-	stepName := strings.TrimPrefix(step.String(), "RoundStep")
-	m.RoundIncrementTotal.With("step", stepName).Add(1)
 }
 
 func (m *Metrics) MarkProposalProcessed(accepted bool) {
@@ -177,7 +144,7 @@ func (m *Metrics) MarkVoteExtensionReceived(accepted bool) {
 
 func (m *Metrics) MarkVoteReceived(vt cmtproto.SignedMsgType, power, totalPower int64) {
 	p := float64(power) / float64(totalPower)
-	n := types.SignedMsgTypeToShortString(vt)
+	n := strings.ToLower(strings.TrimPrefix(vt.String(), "SIGNED_MSG_TYPE_"))
 	m.RoundVotingPowerPercent.With("vote_type", n).Add(p)
 }
 
@@ -186,15 +153,17 @@ func (m *Metrics) MarkRound(r int32, st time.Time) {
 	roundTime := time.Since(st).Seconds()
 	m.RoundDurationSeconds.Observe(roundTime)
 
-	pvn := types.SignedMsgTypeToShortString(cmtproto.PrevoteType)
+	pvt := cmtproto.PrevoteType
+	pvn := strings.ToLower(strings.TrimPrefix(pvt.String(), "SIGNED_MSG_TYPE_"))
 	m.RoundVotingPowerPercent.With("vote_type", pvn).Set(0)
 
-	pcn := types.SignedMsgTypeToShortString(cmtproto.PrecommitType)
+	pct := cmtproto.PrecommitType
+	pcn := strings.ToLower(strings.TrimPrefix(pct.String(), "SIGNED_MSG_TYPE_"))
 	m.RoundVotingPowerPercent.With("vote_type", pcn).Set(0)
 }
 
 func (m *Metrics) MarkLateVote(vt cmtproto.SignedMsgType) {
-	n := types.SignedMsgTypeToShortString(vt)
+	n := strings.ToLower(strings.TrimPrefix(vt.String(), "SIGNED_MSG_TYPE_"))
 	m.LateVotes.With("vote_type", n).Add(1)
 }
 

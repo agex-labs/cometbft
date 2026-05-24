@@ -36,7 +36,8 @@ import (
 
 // Byzantine node sends two different prevotes (nil and blockID) to the same validator
 func TestByzantinePrevoteEquivocation(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	const nValidators = 4
 	const byzantineNode = 0
@@ -148,21 +149,23 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 			require.NoError(t, err)
 			prevote2, err := bcs.signVote(cmtproto.PrevoteType, nil, types.PartSetHeader{}, nil)
 			require.NoError(t, err)
-			peerList := reactors[byzantineNode].Switch.Peers().Copy()
+			peerList := reactors[byzantineNode].Switch.Peers().List()
 			bcs.Logger.Info("Getting peer list", "peers", peerList)
-			// send both conflicting votes to every peer so each validator receives
-			// the equivocation directly, without depending on gossip propagation
-			// racing against height advancement.
-			for _, peer := range peerList {
-				bcs.Logger.Info("Signed and pushed votes", "vote1", prevote1, "vote2", prevote2, "peer", peer)
-				peer.Send(p2p.Envelope{
-					Message:   &cmtcons.Vote{Vote: prevote1.ToProto()},
-					ChannelID: VoteChannel,
-				})
-				peer.Send(p2p.Envelope{
-					Message:   &cmtcons.Vote{Vote: prevote2.ToProto()},
-					ChannelID: VoteChannel,
-				})
+			// send two votes to all peers (1st to one half, 2nd to another half)
+			for i, peer := range peerList {
+				if i < len(peerList)/2 {
+					bcs.Logger.Info("Signed and pushed vote", "vote", prevote1, "peer", peer)
+					peer.Send(p2p.Envelope{
+						Message:   &cmtcons.Vote{Vote: prevote1.ToProto()},
+						ChannelID: VoteChannel,
+					})
+				} else {
+					bcs.Logger.Info("Signed and pushed vote", "vote", prevote2, "peer", peer)
+					peer.Send(p2p.Envelope{
+						Message:   &cmtcons.Vote{Vote: prevote2.ToProto()},
+						ChannelID: VoteChannel,
+					})
+				}
 			}
 		} else {
 			bcs.Logger.Info("Behaving normally")
@@ -202,7 +205,7 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 		if lazyProposer.privValidatorPubKey == nil {
 			// If this node is a validator & proposer in the current round, it will
 			// miss the opportunity to create a block.
-			lazyProposer.Logger.Error(fmt.Sprintf("enterPropose: %v", ErrPubKeyIsNotSet))
+			lazyProposer.Logger.Error(fmt.Sprintf("enterPropose: %v", errPubKeyIsNotSet))
 			return
 		}
 		proposerAddr := lazyProposer.privValidatorPubKey.Address()
@@ -249,26 +252,16 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 	// Evidence should be submitted and committed at the third height but
 	// we will check the first six just in case
 	evidenceFromEachValidator := make([]types.Evidence, nValidators)
-	subErrCh := make(chan error, nValidators)
 
 	wg := new(sync.WaitGroup)
 	for i := 0; i < nValidators; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			sub := blocksSubs[i]
-			for {
-				select {
-				case msg := <-sub.Out():
-					block := msg.Data().(types.EventDataNewBlock).Block
-					if len(block.Evidence.Evidence) != 0 {
-						evidenceFromEachValidator[i] = block.Evidence.Evidence[0]
-						return
-					}
-				case <-sub.Canceled():
-					if err := sub.Err(); err != nil {
-						subErrCh <- err
-					}
+			for msg := range blocksSubs[i].Out() {
+				block := msg.Data().(types.EventDataNewBlock).Block
+				if len(block.Evidence.Evidence) != 0 {
+					evidenceFromEachValidator[i] = block.Evidence.Evidence[0]
 					return
 				}
 			}
@@ -286,11 +279,6 @@ func TestByzantinePrevoteEquivocation(t *testing.T) {
 
 	select {
 	case <-done:
-		select {
-		case err := <-subErrCh:
-			t.Fatalf("subscription unexpectedly canceled: %v", err)
-		default:
-		}
 		for idx, ev := range evidenceFromEachValidator {
 			if assert.NotNil(t, ev, idx) {
 				ev, ok := ev.(*types.DuplicateVoteEvidence)
@@ -313,7 +301,8 @@ func TestByzantineConflictingProposalsWithPartition(t *testing.T) {
 	N := 4
 	logger := consensusLogger().With("test", "byzantine")
 
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	app := newKVStore
 	css, cleanup := randConsensusNet(t, N, "consensus_byzantine_test", newMockTickerFunc(false), app)
@@ -418,7 +407,7 @@ func TestByzantineConflictingProposalsWithPartition(t *testing.T) {
 	// byz proposer sends one block to peers[0]
 	// and the other block to peers[1] and peers[2].
 	// note peers and switches order don't match.
-	peers := switches[0].Peers().Copy()
+	peers := switches[0].Peers().List()
 
 	// partition A
 	ind0 := getSwitchIndex(switches, peers[0])
@@ -506,7 +495,7 @@ func byzantineDecideProposalFunc(ctx context.Context, t *testing.T, height int64
 	block2Hash := block2.Hash()
 
 	// broadcast conflicting proposals/block parts to peers
-	peers := sw.Peers().Copy()
+	peers := sw.Peers().List()
 	t.Logf("Byzantine: broadcasting conflicting proposals to %d peers", len(peers))
 	for i, peer := range peers {
 		if i < len(peers)/2 {
@@ -579,7 +568,7 @@ func NewByzantineReactor(conR *Reactor) *ByzantineReactor {
 	}
 }
 
-func (br *ByzantineReactor) SetSwitch(s p2p.Switcher)              { br.reactor.SetSwitch(s) }
+func (br *ByzantineReactor) SetSwitch(s *p2p.Switch)               { br.reactor.SetSwitch(s) }
 func (br *ByzantineReactor) GetChannels() []*p2p.ChannelDescriptor { return br.reactor.GetChannels() }
 func (br *ByzantineReactor) AddPeer(peer p2p.Peer) {
 	if !br.reactor.IsRunning() {
@@ -592,99 +581,16 @@ func (br *ByzantineReactor) AddPeer(peer p2p.Peer) {
 
 	// Send our state to peer.
 	// If we're syncing, broadcast a RoundStepMessage later upon SwitchToConsensus().
-	if !br.reactor.WaitSync() {
+	if !br.reactor.waitSync {
 		br.reactor.sendNewRoundStepMessage(peer)
 	}
 }
 
-func (br *ByzantineReactor) RemovePeer(peer p2p.Peer, reason any) {
+func (br *ByzantineReactor) RemovePeer(peer p2p.Peer, reason interface{}) {
 	br.reactor.RemovePeer(peer, reason)
 }
 
 func (br *ByzantineReactor) Receive(e p2p.Envelope) {
 	br.reactor.Receive(e)
 }
-
 func (br *ByzantineReactor) InitPeer(peer p2p.Peer) p2p.Peer { return peer }
-
-// Large/oversized proposals should be rejected
-func TestRejectOversizedProposals(t *testing.T) {
-	ctx := t.Context()
-
-	n := 2
-	css, cleanup := randConsensusNet(t, n, "consensus_reactor_test", newMockTickerFunc(false), newKVStore)
-	defer cleanup()
-
-	switches := make([]*p2p.Switch, n)
-	p2pLogger := consensusLogger().With("module", "p2p")
-	for i := 0; i < n; i++ {
-		switches[i] = p2p.MakeSwitch(
-			config.P2P,
-			i,
-			func(_ int, sw *p2p.Switch) *p2p.Switch {
-				return sw
-			})
-		switches[i].SetLogger(p2pLogger.With("validator", i))
-	}
-
-	reactors := make([]p2p.Reactor, n)
-	for i := 0; i < n; i++ {
-		conR := NewReactor(css[i], false)
-		defer func() { require.NoError(t, conR.Stop()) }()
-
-		conR.SetLogger(consensusLogger().With("validator", i))
-		reactors[i] = conR
-	}
-
-	p2p.MakeConnectedSwitches(config.P2P, n, func(i int, _ *p2p.Switch) *p2p.Switch {
-		switches[i].AddReactor("CONSENSUS", reactors[i])
-		return switches[i]
-	}, p2p.Connect2Switches)
-
-	peers := switches[0].Peers().Copy()
-	targetPeer := peers[0]
-
-	height := int64(1)
-	round := int32(0)
-	cs := css[0]
-
-	block, err := cs.createProposalBlock(ctx)
-	require.NoError(t, err)
-
-	blockParts, err := block.MakePartSet(types.BlockPartSizeBytes)
-	require.NoError(t, err)
-
-	// create oversized proposal
-	propBlockID := types.BlockID{Hash: block.Hash(), PartSetHeader: blockParts.Header()}
-	propBlockID.PartSetHeader.Total = 4294967295
-
-	proposal := types.NewProposal(height, round, -1, propBlockID)
-	p := proposal.ToProto()
-	if err := cs.privValidator.SignProposal(cs.state.ChainID, p); err != nil {
-		t.Error(err)
-	}
-	proposal.Signature = p.Signature
-
-	success := targetPeer.Send(p2p.Envelope{
-		ChannelID: DataChannel,
-		Message:   &cmtcons.Proposal{Proposal: *proposal.ToProto()},
-	})
-	require.True(t, success)
-
-	select {
-	case e := <-css[1].peerMsgQueue:
-		// if we receive a message here, the peer incorrectly accepted the
-		// oversized proposal
-		if _, receivedProposal := e.Msg.(*ProposalMessage); receivedProposal {
-			assert.Fail(t, "peer incorrectly accepted oversized proposal")
-			return
-		}
-		// invalid state, we received some other unexpected message type, fail
-		// the test
-		assert.Fail(t, "received unexpected message type on peer msg queue, expected *ProposalMessage")
-	case <-ctx.Done():
-	case <-time.After(500 * time.Millisecond):
-		// timeout after 500ms if nothing has happened and assume peer rejected
-		// the proposal
-	}
-}

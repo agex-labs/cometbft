@@ -84,7 +84,7 @@ type testnetStats struct {
 }
 
 func (t *testnetStats) OutputJSON(net *e2e.Testnet) string {
-	jsn, err := json.Marshal(map[string]any{
+	jsn, err := json.Marshal(map[string]interface{}{
 		"case":         filepath.Base(net.File),
 		"start_height": t.startHeight,
 		"end_height":   t.endHeight,
@@ -97,6 +97,7 @@ func (t *testnetStats) OutputJSON(net *e2e.Testnet) string {
 		"txns":         t.numtxns,
 		"dur":          t.totalTime.Seconds(),
 	})
+
 	if err != nil {
 		return ""
 	}
@@ -207,7 +208,7 @@ func extractTestnetStats(intervals []time.Duration) testnetStats {
 
 	for _, interval := range intervals {
 		diff := (interval - mean).Seconds()
-		std += diff * diff
+		std += math.Pow(diff, 2)
 	}
 	std = math.Sqrt(std / float64(len(intervals)))
 
@@ -217,4 +218,11 @@ func extractTestnetStats(intervals []time.Duration) testnetStats {
 		max:  max,
 		min:  min,
 	}
+}
+
+func min(a, b int64) int64 {
+	if a > b {
+		return b
+	}
+	return a
 }

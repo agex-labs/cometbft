@@ -8,13 +8,13 @@ import (
 
 type LazySprintf struct {
 	format string
-	args   []any
+	args   []interface{}
 }
 
 // NewLazySprintf defers fmt.Sprintf until the Stringer interface is invoked.
 // This is particularly useful for avoiding calling Sprintf when debugging is not
 // active.
-func NewLazySprintf(format string, args ...any) *LazySprintf {
+func NewLazySprintf(format string, args ...interface{}) *LazySprintf {
 	return &LazySprintf{format, args}
 }
 

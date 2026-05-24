@@ -1,36 +1,118 @@
-<div align="left">
-  <h1> CometBFT </h1>
-</div>
+# AgEx Fork of CometBFT
 
-![banner](docs/imgs/banner.svg)
+This is a lightweight fork of CometBFT. The current version of the forked code resides on the [default branch](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-branches#about-the-default-branch).
+
+## Making Changes to the Fork
+
+1. Open a PR against the current default branch (i.e. `agex-fork-v0.38.2`).
+2. Get approval, and merge.
+3. After merging, update the `v4` repository's `go.mod`, and `go.sum` files with your merged `$COMMIT_HASH`.
+4. (In `agex-labs/agex`) `go mod edit -replace github.com/cometbft/cometbft=github.com/agex-labs/cometbft@$COMMIT_HASH`
+5. (In `agex-labs/agex`) `go mod tidy`
+6. (In `agex-labs/agex`) update package references in `mocks/Makefile`. See [here](https://github.com/agex-labs/agex/pull/848) for an example.
+7. Open a PR in `agex-labs/agex` to bump the version of the fork.
+
+## Fork maintenance
+
+We'd like to keep the `main` branch up to date with `cometbft/cometbft`. You can utilize GitHub's [sync fork](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/syncing-a-fork) button to accomplish this. ⚠️ Please only use this on the `main` branch, not on the fork branches as it will discard our commits.⚠️
+
+Note that this doesn't pull in upstream tags, so in order to do this follow these steps:
+1. `git fetch upstream`
+2. `git push --tags`
+
+## AgEx Proto maintenance
+
+In order to support some of our custom functionality, we require some agex protobuf files to be copied into this repository. Currently, the source of truth for protos is in `agex-labs/agex`, and any changes that require updates to any of the protos in this repository should be sync'd over as well. Here are steps for updating and compiling the protos here.
+
+1. Modify the protos in `proto/agexcometbft`.
+2. `make proto-gen`
+
+Note that the protos cannot be copied over directly. golang protobufs share a global namespace, and we have changed the package name slightly to avoid a name clash.
+
+We've also included a new dependency in the `buf.yaml` file for `"cosmos_proto/cosmos.proto"`. If this needs to be updated, run `buf build`. For more information, read [here](https://github.com/agex-labs/agex/tree/main/proto#update-protos).
+
+In the future, we will aim to have a single source of truth for protos.
+
+## Updating CometBFT to new versions
+
+When a new version of CometBFT is published, we may want to adopt the changes in our fork. This process can be somewhat tedious, but below are the recommended steps to accomplish this.
+
+1. Ensure the `main` branch and all tags are up to date by following the steps above in "Fork maintenance".
+2. Create a new branch off the desired CometBFT commit using tags. `git checkout -b agex-fork-$VERSION <CometBFT repo's tag name>`. The new branch should be named something like `agex-fork-$VERSION` where `$VERSION` is the version of CometBFT being forked (should match the CometBFT repo's tag name). i.e. `agex-fork-v0.38.2`.
+3. Push the new branch.
+4. Open a PR which cherry-picks each commit in the current default branch, in order, on to the new `agex-fork-$VERSION` branch (note: you may want to consider creating multiple PRs for this process if there are difficulties or merge conflicts). For example, `git cherry-pick <commit hash>`.
+5. Get approval, and merge.
+6. Update `agex-labs/agex` by following the steps in "Making Changes to the fork" above.
+7. Set `agex-fork-$VERSION` as the [default branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-branches-in-your-repository/changing-the-default-branch) in this repository.
+
+# CometBFT
+
+[Byzantine-Fault Tolerant][bft] [State Machine Replication][smr]. Or
+[Blockchain], for short.
 
 [![Version][version-badge]][version-url]
+[![API Reference][api-badge]][api-url]
 [![Go version][go-badge]][go-url]
 [![Discord chat][discord-badge]][discord-url]
 [![License][license-badge]][license-url]
 [![Sourcegraph][sg-badge]][sg-url]
 
-CometBFT is the most widely-adopted, battle-tested consensus engine in blockchain today. It is a [Byzantine Fault Tolerant (BFT)](https://en.wikipedia.org/wiki/Byzantine_fault) middleware that takes a state transition machine - written in any programming language - and securely replicates it on many machines.
+| Branch  | Tests                                          | Linting                                     |
+|---------|------------------------------------------------|---------------------------------------------|
+| main    | [![Tests][tests-badge]][tests-url]             | [![Lint][lint-badge]][lint-url]             |
+| v0.38.x | [![Tests][tests-badge-v038x]][tests-url-v038x] | [![Lint][lint-badge-v038x]][lint-url-v038x] |
+| v0.37.x | [![Tests][tests-badge-v037x]][tests-url-v037x] | [![Lint][lint-badge-v037x]][lint-url-v037x] |
+| v0.34.x | [![Tests][tests-badge-v034x]][tests-url-v034x] | [![Lint][lint-badge-v034x]][lint-url-v034x] |
 
-CometBFT is highly performant and achieves speeds of up to 10k transactions per second (TPS). Its flagship feature, ABCI++ enables developers to add programmability and customization to every step of the consensus engine.
+CometBFT is a Byzantine Fault Tolerant (BFT) middleware that takes a
+state transition machine - written in any programming language - and securely
+replicates it on many machines.
 
-Developers can use CometBFT for BFT state machine replication of applications written in any programming language and development environment. This modularity gives developers flexibility to choose tools and technologies best suited for specific projects, improves maintainability, and delivers the scalability required for large-scale decentralized applications.
+It is a fork of [Tendermint Core][tm-core] and implements the Tendermint
+consensus algorithm.
 
-CometBFT is a fork of [Tendermint Core][tm-core] and implements the Tendermint consensus algorithm.
+For protocol details, refer to the [CometBFT Specification](./spec/README.md).
+
+For detailed analysis of the consensus protocol, including safety and liveness
+proofs, read our paper, "[The latest gossip on BFT
+consensus](https://arxiv.org/abs/1807.04938)".
+
+## Documentation
+
+Complete documentation can be found on the
+[website](https://docs.cometbft.com/).
 
 ## Releases
 
-Please do not depend on `main` as your production branch. Use [releases](https://github.com/cometbft/cometbft/releases) instead.
+Please do not depend on `main` as your production branch. Use
+[releases](https://github.com/cometbft/cometbft/releases) instead.
+
+If you intend to run CometBFT in production, we're happy to help. To contact
+us, in order of preference:
+
+- [Create a new discussion on
+  GitHub](https://github.com/cometbft/cometbft/discussions)
+- Reach out to us via [Telegram](https://t.me/CometBFT)
+- [Join the Cosmos Network Discord](https://discord.gg/cosmosnetwork) and
+  discuss in
+  [`#cometbft`](https://discord.com/channels/669268347736686612/1069933855307472906)
 
 More on how releases are conducted can be found [here](./RELEASES.md).
 
+## Security
+
+To report a security vulnerability, see our [bug bounty
+program](https://hackerone.com/cosmos). For examples of the kinds of bugs we're
+looking for, see [our security policy](SECURITY.md).
 
 ## Minimum requirements
 
 | CometBFT version | Requirement | Notes             |
 |------------------|-------------|-------------------|
-| main             | Go version  | Go 1.23 or higher |
-| v0.38.x          | Go version  | Go 1.22 or higher |
+| main             | Go version  | Go 1.20 or higher |
+| v0.38.x          | Go version  | Go 1.20 or higher |
+| v0.37.x          | Go version  | Go 1.20 or higher |
+| v0.34.x          | Go version  | Go 1.19 or higher |
 
 ### Install
 
@@ -41,12 +123,24 @@ See the [install guide](./docs/guides/install.md).
 - [Single node](./docs/guides/quick-start.md)
 - [Local cluster using docker-compose](./docs/networks/docker-compose.md)
 
+## Contributing
+
+Please abide by the [Code of Conduct](CODE_OF_CONDUCT.md) in all interactions.
+
+Before contributing to the project, please take a look at the [contributing
+guidelines](CONTRIBUTING.md) and the [style guide](STYLE_GUIDE.md). You may also
+find it helpful to read the [specifications](./spec/README.md), and familiarize
+yourself with our [Architectural Decision Records
+(ADRs)](./docs/architecture/README.md) and [Request For Comments
+(RFCs)](./docs/rfc/README.md).
+
 ## Versioning
 
 ### Semantic Versioning
 
 CometBFT uses [Semantic Versioning](http://semver.org/) to determine when and
-how the version changes.
+how the version changes. According to SemVer, anything in the public API can
+change at any time before version 1.0.0
 
 To provide some stability to users of 0.X.X versions of CometBFT, the MINOR
 version is used to signal breaking changes across CometBFT's API. This API
@@ -58,7 +152,7 @@ Breaking changes to these public APIs will be documented in the CHANGELOG.
 
 ### Upgrades
 
-In an effort to avoid accumulating technical debt, we do not
+In an effort to avoid accumulating technical debt prior to 1.0.0, we do not
 guarantee that breaking changes (i.e. bumps in the MINOR version) will work with
 existing CometBFT blockchains. In these cases you will have to start a new
 blockchain, or write something custom to get the old data into the new chain.
@@ -69,46 +163,36 @@ For more information on upgrading, see [UPGRADING.md](./UPGRADING.md).
 
 ### Supported Versions
 
+Because we are a small core team, we have limited capacity to ship patch
+updates, including security updates. Consequently, we strongly recommend keeping
+CometBFT up-to-date. Upgrading instructions can be found in
+[UPGRADING.md](./UPGRADING.md).
+
 Currently supported versions include:
 
 - v0.38.x: CometBFT v0.38 introduces ABCI 2.0, which implements the entirety of
   ABCI++
+- v0.37.x: CometBFT v0.37 introduces ABCI 1.0, which is the first major step
+  towards the full ABCI++ implementation in ABCI 2.0
+- v0.34.x: The CometBFT v0.34 series is compatible with the Tendermint Core
+  v0.34 series
 
+## Resources
 
-## Developer Community and Support
+### Libraries
 
-The issue list of this repo is exclusively for bug reports and feature requests. We have active, helpful communities on Discord, Telegram, and Slack.
-
-**| Need Help? | Support & Community: [Discord](https://discord.com/invite/interchain) - [Telegram](https://t.me/CosmosOG) - [Talk to an Expert](https://cosmos.network/interest-form) - [Join the #Cosmos-tech Slack Channel](https://forms.gle/A8jawLgB8zuL1FN36) |**
-
-## Security
-
-To report a security vulnerability, see the Cosmos [bug bounty program](https://hackerone.com/cosmos). For examples of the kinds of bugs we're looking for, see [our security policy](SECURITY.md).
-
-## Maintainers
-[Cosmos Labs](https://cosmoslabs.io/) maintains the core components of the stack: Cosmos SDK, CometBFT, IBC, Cosmos EVM, and various developer tools and frameworks. The detailed maintenance policy can be found [here](https://github.com/cosmos/security/blob/main/POLICY.md). In addition to developing and maintaining the Cosmos Stack, Cosmos Labs provides advisory and engineering services for blockchain solutions. [Get in touch with Cosmos Labs](https://www.cosmoslabs.io/contact).
-
-Cosmos Labs is a wholly-owned subsidiary of the [Interchain Foundation](https://interchain.io/), the Swiss nonprofit responsible for treasury management, funding public goods, and supporting governance for Cosmos.
-
-The Cosmos Stack is supported by a robust community of open-source contributors.
-
-## Contributing
-
-If you are interested in working on an issue, please comment on it, and take a look at the [contributing guidelines](./CONTRIBUTING.md). We welcome and appreciate community contributions!
-
-## Documentation and Resources
-
-### Documentation
-- [CometBFT Documentation](https://docs.cosmos.network/cometbft/latest/docs/README)
-- [CometBFT Specification](./spec/README.md)
-- [Documentation](./docs/)
-
-### Cosmos Stack Libraries
-
-- [Cosmos SDK](http://github.com/cosmos/cosmos-sdk) - A framework for building
+- [Cosmos SDK](http://github.com/cosmos/cosmos-sdk); A framework for building
   applications in Golang
-- [The Inter-Blockchain Communication Protocol (IBC)](https://github.com/cosmos/ibc-go/) - A blockchain interoperability protocol that allows blockchains to transfer any type of data encoded in bytes.
-- [Cosmos EVM](https://github.com/cosmos/evm) - Native EVM layer for Cosmos SDK chains.
+- [Tendermint in Rust](https://github.com/informalsystems/tendermint-rs)
+- [ABCI Tower](https://github.com/penumbra-zone/tower-abci)
+
+### Applications
+
+- [Cosmos Hub](https://hub.cosmos.network/)
+- [Terra](https://www.terra.money/)
+- [Celestia](https://celestia.org/)
+- [Anoma](https://anoma.network/)
+- [Vocdoni](https://docs.vocdoni.io/)
 
 ### Research
 
@@ -119,7 +203,15 @@ whitepapers which CometBFT will continue to build on.
 - [Master's Thesis on Tendermint](https://atrium.lib.uoguelph.ca/xmlui/handle/10214/9769)
 - [Original Whitepaper: "Tendermint: Consensus Without Mining"](https://tendermint.com/static/docs/tendermint.pdf)
 
+## Join us
 
+CometBFT is currently maintained by [Informal
+Systems](https://informal.systems). If you'd like to work full-time on CometBFT,
+[we're hiring](https://informal.systems/careers)!
+
+Funding for CometBFT development comes primarily from the [Interchain
+Foundation](https://interchain.io), a Swiss non-profit. Informal Systems also
+maintains [cometbft.com](https://cometbft.com).
 
 [bft]: https://en.wikipedia.org/wiki/Byzantine_fault_tolerance
 [smr]: https://en.wikipedia.org/wiki/State_machine_replication
@@ -128,10 +220,10 @@ whitepapers which CometBFT will continue to build on.
 [version-url]: https://github.com/cometbft/cometbft/releases/latest
 [api-badge]: https://camo.githubusercontent.com/915b7be44ada53c290eb157634330494ebe3e30a/68747470733a2f2f676f646f632e6f72672f6769746875622e636f6d2f676f6c616e672f6764646f3f7374617475732e737667
 [api-url]: https://pkg.go.dev/github.com/cometbft/cometbft
-[go-badge]: https://img.shields.io/badge/go-1.22-blue.svg
+[go-badge]: https://img.shields.io/badge/go-1.20-blue.svg
 [go-url]: https://github.com/moovweb/gvm
 [discord-badge]: https://img.shields.io/discord/669268347736686612.svg
-[discord-url]: https://discord.gg/interchain
+[discord-url]: https://discord.gg/cosmosnetwork
 [license-badge]: https://img.shields.io/github/license/cometbft/cometbft.svg
 [license-url]: https://github.com/cometbft/cometbft/blob/main/LICENSE
 [sg-badge]: https://sourcegraph.com/github.com/cometbft/cometbft/-/badge.svg

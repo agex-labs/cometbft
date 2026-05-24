@@ -8,15 +8,12 @@ import (
 	"strings"
 	"testing"
 	"testing/quick"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cometbft/cometbft/crypto"
 	"github.com/cometbft/cometbft/crypto/ed25519"
-	cryptoenc "github.com/cometbft/cometbft/crypto/encoding"
-	"github.com/cometbft/cometbft/crypto/secp256k1"
 	cmtmath "github.com/cometbft/cometbft/libs/math"
 	cmtrand "github.com/cometbft/cometbft/libs/rand"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -81,10 +78,9 @@ func TestValidatorSetBasic(t *testing.T) {
 	assert.Equal(t, proposerPriority, val.ProposerPriority)
 }
 
-func TestValidatorSet_ValidateBasic(t *testing.T) {
+func TestValidatorSetValidateBasic(t *testing.T) {
 	val, _ := RandValidator(false, 1)
 	badVal := &Validator{}
-	val2, _ := RandValidator(false, 1)
 
 	testCases := []struct {
 		vals ValidatorSet
@@ -125,14 +121,6 @@ func TestValidatorSet_ValidateBasic(t *testing.T) {
 			err: false,
 			msg: "",
 		},
-		{
-			vals: ValidatorSet{
-				Validators: []*Validator{val},
-				Proposer:   val2,
-			},
-			err: true,
-			msg: ErrProposerNotInVals.Error(),
-		},
 	}
 
 	for _, tc := range testCases {
@@ -162,36 +150,6 @@ func TestCopy(t *testing.T) {
 	}
 }
 
-func TestValidatorSet_ProposerPriorityHash(t *testing.T) {
-	vset := NewValidatorSet(nil)
-	assert.Equal(t, []byte(nil), vset.ProposerPriorityHash())
-
-	vset = randValidatorSet(3)
-	assert.NotNil(t, vset.ProposerPriorityHash())
-
-	// Marshaling and unmarshalling do not affect ProposerPriorityHash
-	bz, err := vset.ToProto()
-	assert.NoError(t, err)
-	vsetProto, err := ValidatorSetFromProto(bz)
-	assert.NoError(t, err)
-	assert.Equal(t, vset.ProposerPriorityHash(), vsetProto.ProposerPriorityHash())
-
-	// Copy does not affect ProposerPriorityHash
-	vsetCopy := vset.Copy()
-	assert.Equal(t, vset.ProposerPriorityHash(), vsetCopy.ProposerPriorityHash())
-
-	// Incrementing priorities changes ProposerPriorityHash() but not Hash()
-	vset.IncrementProposerPriority(1)
-	assert.Equal(t, vset.Hash(), vsetCopy.Hash())
-	assert.NotEqual(t, vset.ProposerPriorityHash(), vsetCopy.ProposerPriorityHash())
-
-	// Regression test for #5609: changing a validator's priority must change the hash
-	vsetCopy2 := vset.Copy()
-	vsetCopy2.Validators[1].ProposerPriority = -vset.Validators[1].ProposerPriority * 10
-	assert.NotEqual(t, vsetCopy2.Validators[1].ProposerPriority, vset.Validators[1].ProposerPriority)
-	assert.NotEqual(t, vset.ProposerPriorityHash(), vsetCopy2.ProposerPriorityHash())
-}
-
 // Test that IncrementProposerPriority requires positive times.
 func TestIncrementProposerPriorityPositiveTimes(t *testing.T) {
 	vset := NewValidatorSet([]*Validator{
@@ -206,7 +164,7 @@ func TestIncrementProposerPriorityPositiveTimes(t *testing.T) {
 }
 
 func BenchmarkValidatorSetCopy(b *testing.B) {
-
+	b.StopTimer()
 	vset := NewValidatorSet([]*Validator{})
 	for i := 0; i < 1000; i++ {
 		privKey := ed25519.GenPrivKey()
@@ -217,8 +175,9 @@ func BenchmarkValidatorSetCopy(b *testing.B) {
 			panic("Failed to add validator")
 		}
 	}
+	b.StartTimer()
 
-	for b.Loop() {
+	for i := 0; i < b.N; i++ {
 		vset.Copy()
 	}
 }
@@ -371,7 +330,7 @@ func TestProposerSelection3(t *testing.T) {
 		got := vset.GetProposer().Address
 		expected := proposerOrder[j%4].Address
 		if !bytes.Equal(got, expected) {
-			t.Fatalf("vset.Proposer (%X) does not match expected proposer (%X) for (%d, %d)", got, expected, i, j)
+			t.Fatalf(fmt.Sprintf("vset.Proposer (%X) does not match expected proposer (%X) for (%d, %d)", got, expected, i, j))
 		}
 
 		// serialize, deserialize, check proposer
@@ -382,11 +341,13 @@ func TestProposerSelection3(t *testing.T) {
 		if i != 0 {
 			if !bytes.Equal(got, computed.Address) {
 				t.Fatalf(
-					"vset.Proposer (%X) does not match computed proposer (%X) for (%d, %d)",
-					got,
-					computed.Address,
-					i,
-					j,
+					fmt.Sprintf(
+						"vset.Proposer (%X) does not match computed proposer (%X) for (%d, %d)",
+						got,
+						computed.Address,
+						i,
+						j,
+					),
 				)
 			}
 		}
@@ -395,7 +356,7 @@ func TestProposerSelection3(t *testing.T) {
 		times := int32(1)
 		mod := (cmtrand.Int() % 5) + 1
 		if cmtrand.Int()%mod > 0 {
-			// sometimes it's up to 5
+			// sometimes its up to 5
 			times = (cmtrand.Int31() % 4) + 1
 		}
 		vset.IncrementProposerPriority(times)
@@ -476,25 +437,6 @@ func TestValidatorSetTotalVotingPowerPanicsOnOverflow(t *testing.T) {
 	}
 
 	assert.Panics(t, shouldPanic)
-}
-
-func TestValidatorSetFromProtoReturnsErrorOnOverflow(t *testing.T) {
-	// ValidatorSetFromProto should return an error instead of panicking when total voting power exceeds MaxTotalVotingPower.
-	pubKey := ed25519.GenPrivKey().PubKey()
-	pkProto, err := cryptoenc.PubKeyToProto(pubKey)
-	require.NoError(t, err)
-
-	protoVals := &cmtproto.ValidatorSet{
-		Validators: []*cmtproto.Validator{
-			{Address: pubKey.Address(), PubKey: pkProto, VotingPower: math.MaxInt64, ProposerPriority: 0},
-			{Address: pubKey.Address(), PubKey: pkProto, VotingPower: math.MaxInt64, ProposerPriority: 0},
-		},
-		Proposer: &cmtproto.Validator{Address: pubKey.Address(), PubKey: pkProto, VotingPower: math.MaxInt64, ProposerPriority: 0},
-	}
-
-	_, err = ValidatorSetFromProto(protoVals)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceeds maximum")
 }
 
 func TestAvgProposerPriority(t *testing.T) {
@@ -858,8 +800,7 @@ func verifyValidatorSet(t *testing.T, valSet *ValidatorSet) {
 
 	// verify that the set's total voting power has been updated
 	tvp := valSet.totalVotingPower
-	err := valSet.updateTotalVotingPower()
-	require.NoError(t, err)
+	valSet.updateTotalVotingPower()
 	expectedTvp := valSet.TotalVotingPower()
 	assert.Equal(t, expectedTvp, tvp,
 		"expected TVP %d. Got %d, valSet=%s", expectedTvp, tvp, valSet)
@@ -1484,6 +1425,7 @@ func TestValSetUpdateOverflowRelated(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			valSet := createNewValidatorSet(tt.startVals)
 			verifyValidatorSet(t, valSet)
@@ -1627,8 +1569,9 @@ func BenchmarkUpdates(b *testing.B) {
 	for j := 0; j < m; j++ {
 		newValList[j] = newValidator([]byte(fmt.Sprintf("v%d", j+l)), 1000)
 	}
+	b.ResetTimer()
 
-	for b.Loop() {
+	for i := 0; i < b.N; i++ {
 		// Add m validators to valSetCopy
 		valSetCopy := valSet.Copy()
 		assert.NoError(b, valSetCopy.UpdateWithChangeSet(newValList))
@@ -1649,99 +1592,6 @@ func TestVerifyCommitWithInvalidProposerKey(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestVerifyCommitExtended(t *testing.T) {
-	const (
-		chainID = "test_chain_id"
-		height  = int64(3)
-		round   = int32(1)
-	)
-	t.Run("happy path", func(t *testing.T) {
-		// ARRANGE
-		blockID := makeBlockIDRandom()
-		voteSet, valSet, vals := randVoteSet(height, round, cmtproto.PrecommitType, 4, 10, true)
-		extCommit, err := MakeExtCommit(blockID, height, round, voteSet, vals, time.Now(), true)
-		require.NoError(t, err)
-
-		// ACT
-		err = valSet.VerifyCommitExtended(chainID, blockID, height, extCommit)
-
-		// ASSERT
-		require.NoError(t, err)
-	})
-
-	t.Run("invalid signature", func(t *testing.T) {
-		// ARRANGE
-		blockID := makeBlockIDRandom()
-		voteSet, valSet, vals := randVoteSet(height, round, cmtproto.PrecommitType, 4, 10, true)
-		extCommit, err := MakeExtCommit(blockID, height, round, voteSet, vals, time.Now(), true)
-		require.NoError(t, err)
-		require.NotEmpty(t, extCommit.ExtendedSignatures[1].ExtensionSignature)
-		extCommit.ExtendedSignatures[1].ExtensionSignature = []byte("invalid")
-
-		// ACT
-		err = valSet.VerifyCommitExtended(chainID, blockID, height, extCommit)
-
-		// ASSERT
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid vote extension signature (val #1)")
-	})
-
-	t.Run("nil extended commit", func(t *testing.T) {
-		// ACT
-		err := (&ValidatorSet{}).VerifyCommitExtended(chainID, makeBlockIDRandom(), height, nil)
-
-		// ASSERT
-		require.Error(t, err)
-		assert.Equal(t, "nil extended commit", err.Error())
-	})
-
-	t.Run("allows absent and nil votes in extended commit", func(t *testing.T) {
-		// ARRANGE
-		blockID := makeBlockIDRandom()
-		voteSet, valSet, vals := randVoteSet(height, round, cmtproto.PrecommitType, 7, 10, true)
-		now := time.Now()
-
-		for i := 0; i < 5; i++ {
-			pubKey, err := vals[i].GetPubKey()
-			require.NoError(t, err)
-
-			vote := &Vote{
-				ValidatorAddress: pubKey.Address(),
-				ValidatorIndex:   int32(i),
-				Height:           height,
-				Round:            round,
-				Type:             cmtproto.PrecommitType,
-				BlockID:          blockID,
-				Timestamp:        now,
-			}
-
-			added, err := signAddVote(vals[i], vote, voteSet)
-			require.NoError(t, err)
-			require.True(t, added)
-		}
-
-		nilVote, err := MakeVote(vals[5], chainID, 5, height, round, cmtproto.PrecommitType, BlockID{}, now)
-		require.NoError(t, err)
-		added, err := voteSet.AddVote(nilVote)
-		require.NoError(t, err)
-		require.True(t, added)
-
-		extCommit := voteSet.MakeExtendedCommit(ABCIParams{VoteExtensionsEnableHeight: height})
-		require.Equal(t, BlockIDFlagNil, extCommit.ExtendedSignatures[5].BlockIDFlag)
-		require.Equal(t, BlockIDFlagAbsent, extCommit.ExtendedSignatures[6].BlockIDFlag)
-		require.Empty(t, extCommit.ExtendedSignatures[5].Extension)
-		require.Empty(t, extCommit.ExtendedSignatures[5].ExtensionSignature)
-		require.Empty(t, extCommit.ExtendedSignatures[6].Extension)
-		require.Empty(t, extCommit.ExtendedSignatures[6].ExtensionSignature)
-
-		// ACT
-		err = valSet.VerifyCommitExtended(chainID, blockID, height, extCommit)
-
-		// ASSERT
-		require.NoError(t, err)
-	})
-}
-
 func TestVerifyCommitSingleWithInvalidSignatures(t *testing.T) {
 	vs := &ValidatorSet{
 		Validators: []*Validator{{}, {}},
@@ -1759,181 +1609,6 @@ func TestVerifyCommitSingleWithInvalidSignatures(t *testing.T) {
 	// only count the signatures that are for the block
 	count := func(c CommitSig) bool { return c.BlockIDFlag == BlockIDFlagCommit }
 
-	err := verifyCommitSingle(cid, vs, commit, votingPowerNeeded, ignore, count, true, true, nil)
-	require.Error(t, err)
-
-	cache := NewSignatureCache()
-	err = verifyCommitSingle(cid, vs, commit, votingPowerNeeded, ignore, count, true, true, cache)
-	require.Error(t, err)
-	require.Equal(t, 0, cache.Len())
-}
-
-func TestValidatorSet_AllKeysHaveSameType(t *testing.T) {
-	testCases := []struct {
-		vals     *ValidatorSet
-		sameType bool
-	}{
-		{
-			vals:     NewValidatorSet([]*Validator{}),
-			sameType: true,
-		},
-		{
-			vals:     randValidatorSet(1),
-			sameType: true,
-		},
-		{
-			vals:     randValidatorSet(2),
-			sameType: true,
-		},
-		{
-			vals:     NewValidatorSet([]*Validator{randValidator(100), NewValidator(secp256k1.GenPrivKey().PubKey(), 200)}),
-			sameType: false,
-		},
-	}
-
-	for i, tc := range testCases {
-		if tc.sameType {
-			assert.True(t, tc.vals.AllKeysHaveSameType(), "test %d", i)
-		} else {
-			assert.False(t, tc.vals.AllKeysHaveSameType(), "test %d", i)
-		}
-	}
-}
-
-func TestValidatorSet_TotalVotingPowerSafe(t *testing.T) {
-	testCases := []struct {
-		name          string
-		validators    []*Validator
-		expectedPower int64
-		expectError   bool
-		errorContains string
-	}{
-		{
-			name: "happy path - normal validators",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), 100),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 200),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 300),
-			},
-			expectedPower: 600,
-			expectError:   false,
-		},
-		{
-			name:          "zero state - empty validator set",
-			validators:    []*Validator{},
-			expectedPower: 0,
-			expectError:   false,
-		},
-		{
-			name:          "zero state - nil validator set",
-			validators:    nil,
-			expectedPower: 0,
-			expectError:   false,
-		},
-		{
-			name: "single validator",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), 1000),
-			},
-			expectedPower: 1000,
-			expectError:   false,
-		},
-		{
-			name: "boundary - exactly at MaxTotalVotingPower",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), MaxTotalVotingPower),
-			},
-			expectedPower: MaxTotalVotingPower,
-			expectError:   false,
-		},
-		{
-			name: "boundary - sum equals MaxTotalVotingPower",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), MaxTotalVotingPower-100),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 100),
-			},
-			expectedPower: MaxTotalVotingPower,
-			expectError:   false,
-		},
-		{
-			name: "overflow - exceeds MaxTotalVotingPower",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), MaxTotalVotingPower/2+1),
-				NewValidator(ed25519.GenPrivKey().PubKey(), MaxTotalVotingPower/2+1),
-			},
-			expectedPower: 0,
-			expectError:   true,
-			errorContains: "exceeds maximum",
-		},
-		{
-			name: "overflow - multiple validators exceeding MaxTotalVotingPower",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), MaxTotalVotingPower),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 1),
-			},
-			expectedPower: 0,
-			expectError:   true,
-			errorContains: "exceeds maximum",
-		},
-		{
-			name: "overflow - three large validators",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), math.MaxInt64/2),
-				NewValidator(ed25519.GenPrivKey().PubKey(), math.MaxInt64/2),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 100),
-			},
-			expectedPower: 0,
-			expectError:   true,
-			errorContains: "exceeds maximum",
-		},
-		{
-			name: "validators with zero voting power",
-			validators: []*Validator{
-				NewValidator(ed25519.GenPrivKey().PubKey(), 100),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 0),
-				NewValidator(ed25519.GenPrivKey().PubKey(), 200),
-			},
-			expectedPower: 300,
-			expectError:   false,
-		},
-		{
-			name: "large number of validators - within limit",
-			validators: func() []*Validator {
-				vals := make([]*Validator, 100)
-				for i := 0; i < 100; i++ {
-					vals[i] = NewValidator(ed25519.GenPrivKey().PubKey(), 1000)
-				}
-				return vals
-			}(),
-			expectedPower: 100000,
-			expectError:   false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Create validator set without using NewValidatorSet to avoid panic on overflow
-			valSet := &ValidatorSet{
-				Validators: tc.validators,
-			}
-
-			// Call TotalVotingPowerSafe
-			totalPower, err := valSet.TotalVotingPowerSafe()
-
-			// Assert expectations
-			if tc.expectError {
-				require.Error(t, err, "expected error but got none")
-				if tc.errorContains != "" {
-					require.Contains(t, err.Error(), tc.errorContains,
-						"error message should contain expected text")
-				}
-				require.Equal(t, tc.expectedPower, totalPower,
-					"power should be %d when error occurs", tc.expectedPower)
-			} else {
-				require.NoError(t, err, "unexpected error: %v", err)
-				require.Equal(t, tc.expectedPower, totalPower,
-					"total voting power should be %d", tc.expectedPower)
-			}
-		})
-	}
+	err := verifyCommitSingle(cid, vs, commit, votingPowerNeeded, ignore, count, true, true)
+	assert.Error(t, err)
 }

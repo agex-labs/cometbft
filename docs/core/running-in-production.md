@@ -15,17 +15,17 @@ instructions](../guides/install.md) for details.
 CometBFT keeps multiple distinct databases in the `$CMTHOME/data`:
 
 - `blockstore.db`: Keeps the entire blockchain - stores blocks,
-  block commits, and block metadata, each indexed by height. Used to sync new
+  block commits, and block meta data, each indexed by height. Used to sync new
   peers.
 - `evidence.db`: Stores all verified evidence of misbehavior.
-- `state.db`: Stores the current blockchain state (i.e. height, validators,
+- `state.db`: Stores the current blockchain state (ie. height, validators,
   consensus params). Only grows if consensus params or validators change. Also
   used to temporarily store intermediate results during block processing.
-- `tx_index.db`: Indexes transactions and by tx hash and height. The tx results are indexed if they are added to the `FinalizeBlock` response in the application.
+- `tx_index.db`: Indexes txs (and their results) by tx hash and by DeliverTx result events.
 
-By default, CometBFT will only index transactions by their hash and height, if
-you want the result events to be indexed, see [indexing
-transactions](../app-dev/indexing-transactions.md) for details.
+By default, CometBFT will only index txs by their hash and height, not by their DeliverTx
+result events. See [indexing transactions](../app-dev/indexing-transactions.md) for
+details.
 
 Applications can expose block pruning strategies to the node operator.
 Please read the documentation of your application to find out more details.
@@ -42,24 +42,6 @@ modules can be found [here](./how-to-read-logs.md#list-of-modules). If
 you're trying to debug CometBFT or asked to provide logs with debug
 logging level, you can do so by running CometBFT with
 `--log_level="*:debug"`.
-
-#### Stripping debug log messages at compile-time
-
-Logging debug messages can lead to significant memory allocations, especially when outputting variable values. In Go,
-even if `log_level` is not set to `debug`, these allocations can still occur because the program evaluates the debug
-statements regardless of the log level.
-
-To prevent unnecessary memory usage, you can strip out all debug-level code from the binary at compile time using
-build flags. This approach improves the performance of CometBFT by excluding debug messages entirely, even when log_level
-is set to debug. This technique is ideal for production environments that prioritize performance optimization over debug logging.
-
-In order to build a binary stripping all debug log messages (e.g. `log.Debug()`) from the binary, use the `nodebug` tag:
-```
-COMETBFT_BUILD_OPTIONS=nodebug make install
-```
-
-> Note: Compiling CometBFT with this method will completely disable all debug messages. If you require debug output,
-> avoid compiling the binary with the `nodebug` build tag.
 
 ## Write Ahead Logs (WAL)
 
@@ -80,12 +62,12 @@ If your `consensus.wal` is corrupted, see [below](#wal-corruption).
 
 ### Mempool WAL
 
-The `mempool.wal` logs all incoming transactions before running CheckTx, but is
+The `mempool.wal` logs all incoming txs before running CheckTx, but is
 otherwise not used in any programmatic way. It's just a kind of manual
 safe guard. Note the mempool provides no durability guarantees - a tx sent to one or many nodes
 may never make it into the blockchain if those nodes crash before being able to
-propose it. Clients must monitor their transactions by subscribing over websockets,
-polling for them, or using `/broadcast_tx_commit`. In the worst case, transactions can be
+propose it. Clients must monitor their txs by subscribing over websockets,
+polling for them, or using `/broadcast_tx_commit`. In the worst case, txs can be
 resent from the mempool WAL manually.
 
 For the above reasons, the `mempool.wal` is disabled by default. To enable, set
@@ -301,7 +283,7 @@ disk space over time, we are planning to implement state syncing (See [this
 issue](https://github.com/tendermint/tendermint/issues/828)). So, storing all
 the past blocks will not be necessary.
 
-### Validator signing on 32-bit architectures (or ARM)
+### Validator signing on 32 bit architectures (or ARM)
 
 Both our `ed25519` and `secp256k1` implementations require constant time
 `uint64` multiplication. Non-constant time crypto can (and has) leaked
@@ -311,7 +293,7 @@ depends on the compiler to enforce that it is constant time. It's unclear at
 this point whenever the Golang compiler does this correctly for all
 implementations.
 
-**We do not support nor recommend running a validator on 32-bit architectures OR
+**We do not support nor recommend running a validator on 32 bit architectures OR
 the "VIA Nano 2000 Series", and the architectures in the ARM section rated
 "S-".**
 
@@ -377,7 +359,7 @@ applications, setting it to true is not a problem.
 - `consensus.peer_gossip_sleep_duration`
 
 You can try to reduce the time your node sleeps before checking if
-there's something to send its peers.
+theres something to send its peers.
 
 - `consensus.timeout_commit`
 

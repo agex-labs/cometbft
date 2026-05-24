@@ -33,7 +33,7 @@ Used by the [transport](#transportgo) to store connected peers.
 
 Defines several error types.
 
-`ErrRejected` enumerates a number of reasons for which a peer was rejected.
+`ErrRejected` enumerates a number of reason for which a peer was rejected.
 Mainly produced by the [transport](#transportgo),
 but also by the [switch](#switchgo).
 
@@ -116,7 +116,7 @@ Interface `IPeerSet` offers methods to access a table of [`Peer`](#peergo) insta
 Type `PeerSet` implements a thread-safe table of [`Peer`](#peergo) instances,
 used by the [switch](#switchgo).
 
-The switch provides limited access to this table by returning a `IPeerSet`
+The switch provides limited access to this table by returing a `IPeerSet`
 instance, used by the [PEX reactor](#pex_reactorgo).
 
 ### `switch.go`

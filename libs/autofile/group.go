@@ -16,8 +16,6 @@ import (
 	"github.com/cometbft/cometbft/libs/service"
 )
 
-var indexedFilePattern = regexp.MustCompile(`^.+\.([0-9]{3,})$`)
-
 const (
 	defaultGroupCheckDuration = 5000 * time.Millisecond
 	defaultHeadSizeLimit      = 10 * 1024 * 1024       // 10MB
@@ -67,7 +65,6 @@ type Group struct {
 	groupCheckDuration time.Duration
 	minIndex           int // Includes head
 	maxIndex           int // Includes head, where Head will move to
-	dirty              bool
 
 	// close this when the processTicks routine is done.
 	// this ensures we can cleanup the dir after calling Stop
@@ -110,7 +107,8 @@ func OpenGroup(headPath string, groupOptions ...func(*Group)) (*Group, error) {
 	g.BaseService = *service.NewBaseService(nil, "Group", g)
 
 	gInfo := g.readGroupInfo()
-	g.minIndex, g.maxIndex = gInfo.MinIndex, gInfo.MaxIndex
+	g.minIndex = gInfo.MinIndex
+	g.maxIndex = gInfo.MaxIndex
 	return g, nil
 }
 
@@ -148,7 +146,7 @@ func (g *Group) OnStart() error {
 func (g *Group) OnStop() {
 	g.ticker.Stop()
 	if err := g.FlushAndSync(); err != nil {
-		g.Logger.Error("Error flushing to disk", "err", err)
+		g.Logger.Error("Error flushin to disk", "err", err)
 	}
 }
 
@@ -162,7 +160,7 @@ func (g *Group) Wait() {
 // Close closes the head file. The group must be stopped by this moment.
 func (g *Group) Close() {
 	if err := g.FlushAndSync(); err != nil {
-		g.Logger.Error("Error flushing to disk", "err", err)
+		g.Logger.Error("Error flushin to disk", "err", err)
 	}
 
 	g.mtx.Lock()
@@ -206,11 +204,7 @@ func (g *Group) MinIndex() int {
 func (g *Group) Write(p []byte) (nn int, err error) {
 	g.mtx.Lock()
 	defer g.mtx.Unlock()
-	nn, err = g.headBuf.Write(p)
-	if nn > 0 {
-		g.dirty = true
-	}
-	return nn, err
+	return g.headBuf.Write(p)
 }
 
 // WriteLine writes line into the current head of the group. It also appends "\n".
@@ -219,10 +213,7 @@ func (g *Group) Write(p []byte) (nn int, err error) {
 func (g *Group) WriteLine(line string) error {
 	g.mtx.Lock()
 	defer g.mtx.Unlock()
-	nn, err := g.headBuf.Write([]byte(line + "\n"))
-	if nn > 0 {
-		g.dirty = true
-	}
+	_, err := g.headBuf.Write([]byte(line + "\n"))
 	return err
 }
 
@@ -238,15 +229,9 @@ func (g *Group) Buffered() int {
 func (g *Group) FlushAndSync() error {
 	g.mtx.Lock()
 	defer g.mtx.Unlock()
-	if !g.dirty {
-		return nil
-	}
 	err := g.headBuf.Flush()
 	if err == nil {
 		err = g.Head.Sync()
-	}
-	if err == nil {
-		g.dirty = false
 	}
 	return err
 }
@@ -329,8 +314,6 @@ func (g *Group) RotateFile() {
 		panic(err)
 	}
 
-	g.dirty = false
-
 	if err := g.Head.closeFile(); err != nil {
 		panic(err)
 	}
@@ -347,7 +330,8 @@ func (g *Group) RotateFile() {
 // CONTRACT: Caller must close the returned GroupReader.
 func (g *Group) NewReader(index int) (*GroupReader, error) {
 	r := newGroupReader(g)
-	if err := r.SetIndex(index); err != nil {
+	err := r.SetIndex(index)
+	if err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -373,7 +357,7 @@ func (g *Group) ReadGroupInfo() GroupInfo {
 func (g *Group) readGroupInfo() GroupInfo {
 	groupDir := filepath.Dir(g.Head.Path)
 	headBase := filepath.Base(g.Head.Path)
-	minIndex, maxIndex := -1, -1
+	var minIndex, maxIndex int = -1, -1
 	var totalSize, headSize int64 = 0, 0
 
 	dir, err := os.Open(groupDir)
@@ -388,33 +372,32 @@ func (g *Group) readGroupInfo() GroupInfo {
 
 	// For each file in the directory, filter by pattern
 	for _, fileInfo := range fiz {
-		fileName := fileInfo.Name()
-		fileSize := fileInfo.Size()
-		totalSize += fileSize
-
-		if fileName == headBase {
+		if fileInfo.Name() == headBase {
+			fileSize := fileInfo.Size()
+			totalSize += fileSize
 			headSize = fileSize
 			continue
-		}
-
-		if !strings.HasPrefix(fileName, headBase) {
-			continue
-		}
-
-		submatch := indexedFilePattern.FindStringSubmatch(fileName)
-		if len(submatch) == 2 {
-			fileIndex, err := strconv.Atoi(submatch[1])
-			if err != nil {
-				panic(err)
-			}
-			if fileIndex > maxIndex {
-				maxIndex = fileIndex
-			}
-			if minIndex == -1 || fileIndex < minIndex {
-				minIndex = fileIndex
+		} else if strings.HasPrefix(fileInfo.Name(), headBase) {
+			fileSize := fileInfo.Size()
+			totalSize += fileSize
+			indexedFilePattern := regexp.MustCompile(`^.+\.([0-9]{3,})$`)
+			submatch := indexedFilePattern.FindSubmatch([]byte(fileInfo.Name()))
+			if len(submatch) != 0 {
+				// Matches
+				fileIndex, err := strconv.Atoi(string(submatch[1]))
+				if err != nil {
+					panic(err)
+				}
+				if maxIndex < fileIndex {
+					maxIndex = fileIndex
+				}
+				if minIndex == -1 || fileIndex < minIndex {
+					minIndex = fileIndex
+				}
 			}
 		}
 	}
+
 	// Now account for the head.
 	if minIndex == -1 {
 		// If there were no numbered files,
@@ -519,11 +502,11 @@ func (gr *GroupReader) openFile(index int) error {
 	gr.Group.mtx.Lock()
 	defer gr.Group.mtx.Unlock()
 
-	if index > gr.maxIndex {
+	if index > gr.Group.maxIndex {
 		return io.EOF
 	}
 
-	curFilePath := filePathForIndex(gr.Head.Path, index, gr.maxIndex)
+	curFilePath := filePathForIndex(gr.Head.Path, index, gr.Group.maxIndex)
 	curFile, err := os.OpenFile(curFilePath, os.O_RDONLY|os.O_CREATE, autoFilePerms)
 	if err != nil {
 		return err

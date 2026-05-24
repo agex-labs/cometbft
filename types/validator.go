@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/cometbft/cometbft/crypto"
@@ -55,14 +54,14 @@ func (v *Validator) ValidateBasic() error {
 	return nil
 }
 
-// Copy creates a new copy of the validator so we can mutate ProposerPriority.
+// Creates a new copy of the validator so we can mutate ProposerPriority.
 // Panics if the validator is nil.
 func (v *Validator) Copy() *Validator {
 	vCopy := *v
 	return &vCopy
 }
 
-// CompareProposerPriority returns the one with higher ProposerPriority.
+// Returns the one with higher ProposerPriority.
 func (v *Validator) CompareProposerPriority(other *Validator) *Validator {
 	if v == nil {
 		return other
@@ -85,7 +84,7 @@ func (v *Validator) CompareProposerPriority(other *Validator) *Validator {
 	}
 }
 
-// String returns a string representation of Validator.
+// String returns a string representation of String.
 //
 // 1. address
 // 2. public key
@@ -104,20 +103,16 @@ func (v *Validator) String() string {
 
 // ValidatorListString returns a prettified validator list for logging purposes.
 func ValidatorListString(vals []*Validator) string {
-	var sb strings.Builder
+	chunks := make([]string, len(vals))
 	for i, val := range vals {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString(val.Address.String())
-		sb.WriteString(":")
-		sb.WriteString(strconv.FormatInt(val.VotingPower, 10))
+		chunks[i] = fmt.Sprintf("%s:%d", val.Address, val.VotingPower)
 	}
-	return sb.String()
+
+	return strings.Join(chunks, ",")
 }
 
 // Bytes computes the unique encoding of a validator with a given voting power.
-// These are the bytes that get hashed in consensus. It excludes address
+// These are the bytes that gets hashed in consensus. It excludes address
 // as its redundant with the pubkey. This also excludes ProposerPriority
 // which changes every round.
 func (v *Validator) Bytes() []byte {
@@ -138,7 +133,7 @@ func (v *Validator) Bytes() []byte {
 	return bz
 }
 
-// ToProto converts Validator to protobuf
+// ToProto converts Valiator to protobuf
 func (v *Validator) ToProto() (*cmtproto.Validator, error) {
 	if v == nil {
 		return nil, errors.New("nil validator")
@@ -159,7 +154,7 @@ func (v *Validator) ToProto() (*cmtproto.Validator, error) {
 	return &vp, nil
 }
 
-// ValidatorFromProto sets a protobuf Validator to the given pointer.
+// FromProto sets a protobuf Validator to the given pointer.
 // It returns an error if the public key is invalid.
 func ValidatorFromProto(vp *cmtproto.Validator) (*Validator, error) {
 	if vp == nil {

@@ -8,12 +8,11 @@ import (
 
 // Logger is what any CometBFT library should take.
 type Logger interface {
-	Debug(msg string, keyvals ...any)
-	Info(msg string, keyvals ...any)
-	Warn(msg string, keyvals ...any)
-	Error(msg string, keyvals ...any)
+	Debug(msg string, keyvals ...interface{})
+	Info(msg string, keyvals ...interface{})
+	Error(msg string, keyvals ...interface{})
 
-	With(keyvals ...any) Logger
+	With(keyvals ...interface{}) Logger
 }
 
 // NewSyncWriter returns a new writer that is safe for concurrent use by

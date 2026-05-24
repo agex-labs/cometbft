@@ -3,7 +3,6 @@ package privval
 import (
 	"fmt"
 	"net"
-	"sync/atomic"
 	"time"
 
 	"github.com/cometbft/cometbft/libs/log"
@@ -20,7 +19,7 @@ type SignerListenerEndpointOption func(*SignerListenerEndpoint)
 //
 // Default: 5s
 func SignerListenerEndpointTimeoutReadWrite(timeout time.Duration) SignerListenerEndpointOption {
-	return func(sl *SignerListenerEndpoint) { sl.timeoutReadWrite = timeout }
+	return func(sl *SignerListenerEndpoint) { sl.signerEndpoint.timeoutReadWrite = timeout }
 }
 
 // SignerListenerEndpoint listens for an external process to dial in and keeps
@@ -35,10 +34,9 @@ type SignerListenerEndpoint struct {
 	connectRequestCh      chan struct{}
 	connectionAvailableCh chan net.Conn
 
-	timeoutAccept   time.Duration
-	acceptFailCount atomic.Uint32
-	pingTimer       *time.Ticker
-	pingInterval    time.Duration
+	timeoutAccept time.Duration
+	pingTimer     *time.Ticker
+	pingInterval  time.Duration
 
 	instanceMtx cmtsync.Mutex // Ensures instance public methods access, i.e. SendRequest
 }
@@ -55,7 +53,7 @@ func NewSignerListenerEndpoint(
 	}
 
 	sl.BaseService = *service.NewBaseService(logger, "SignerListenerEndpoint", sl)
-	sl.timeoutReadWrite = defaultTimeoutReadWriteSeconds * time.Second
+	sl.signerEndpoint.timeoutReadWrite = defaultTimeoutReadWriteSeconds * time.Second
 
 	for _, optionFunc := range options {
 		optionFunc(sl)
@@ -66,11 +64,11 @@ func NewSignerListenerEndpoint(
 
 // OnStart implements service.Service.
 func (sl *SignerListenerEndpoint) OnStart() error {
-	sl.connectRequestCh = make(chan struct{}, 1) // Buffer of 1 to allow `serviceLoop` to re-trigger itself.
+	sl.connectRequestCh = make(chan struct{})
 	sl.connectionAvailableCh = make(chan net.Conn)
 
-	// NOTE: ping timeout must be less than read/write timeout.
-	sl.pingInterval = time.Duration(sl.timeoutReadWrite.Milliseconds()*2/3) * time.Millisecond
+	// NOTE: ping timeout must be less than read/write timeout
+	sl.pingInterval = time.Duration(sl.signerEndpoint.timeoutReadWrite.Milliseconds()*2/3) * time.Millisecond
 	sl.pingTimer = time.NewTicker(sl.pingInterval)
 
 	go sl.serviceLoop()
@@ -161,11 +159,9 @@ func (sl *SignerListenerEndpoint) acceptNewConnection() (net.Conn, error) {
 	sl.Logger.Info("SignerListener: Listening for new connection")
 	conn, err := sl.listener.Accept()
 	if err != nil {
-		sl.acceptFailCount.Add(1)
 		return nil, err
 	}
 
-	sl.acceptFailCount.Store(0)
 	return conn, nil
 }
 
@@ -185,27 +181,23 @@ func (sl *SignerListenerEndpoint) serviceLoop() {
 	for {
 		select {
 		case <-sl.connectRequestCh:
-			// On start, listen timeouts can queue a duplicate connect request to queue
-			// while the first request connects.  Drop duplicate request.
-			if sl.IsConnected() {
-				sl.Logger.Debug("SignerListener: Connected. Drop Listen Request")
-				continue
-			}
+			{
+				conn, err := sl.acceptNewConnection()
+				if err == nil {
+					sl.Logger.Info("SignerListener: Connected")
 
-			// Listen for remote signer
-			conn, err := sl.acceptNewConnection()
-			if err != nil {
-				sl.Logger.Error("SignerListener: Error accepting connection", "err", err, "failures", sl.acceptFailCount.Load())
-				sl.triggerConnect()
-				continue
-			}
+					// We have a good connection, wait for someone that needs one otherwise cancellation
+					select {
+					case sl.connectionAvailableCh <- conn:
+					case <-sl.Quit():
+						return
+					}
+				}
 
-			// We have a good connection, wait for someone that needs one otherwise cancellation
-			sl.Logger.Info("SignerListener: Connected")
-			select {
-			case sl.connectionAvailableCh <- conn:
-			case <-sl.Quit():
-				return
+				select {
+				case sl.connectRequestCh <- struct{}{}:
+				default:
+				}
 			}
 		case <-sl.Quit():
 			return

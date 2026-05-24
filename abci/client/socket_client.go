@@ -210,12 +210,12 @@ func (cli *socketClient) didRecvResponse(res *types.Response) error {
 	// Get the first ReqRes.
 	next := cli.reqSent.Front()
 	if next == nil {
-		return ErrUnexpectedResponse{Response: *res, Reason: "no call was made"}
+		return fmt.Errorf("unexpected response %T when no call was made", res.Value)
 	}
 
 	reqres := next.Value.(*ReqRes)
 	if !resMatchesReq(reqres.Request, res) {
-		return ErrUnexpectedResponse{Response: *res, Reason: fmt.Sprintf("unexpected response to the request %T", reqres.Request.Value)}
+		return fmt.Errorf("unexpected response %T to the request %T", res.Value, reqres.Request.Value)
 	}
 
 	reqres.Response = res
@@ -278,28 +278,6 @@ func (cli *socketClient) CheckTx(ctx context.Context, req *types.RequestCheckTx)
 		return nil, err
 	}
 	return reqRes.Response.GetCheckTx(), cli.Error()
-}
-
-func (cli *socketClient) InsertTx(ctx context.Context, req *types.RequestInsertTx) (*types.ResponseInsertTx, error) {
-	reqRes, err := cli.queueRequest(ctx, types.ToRequestInsertTx(req))
-	if err != nil {
-		return nil, err
-	}
-	if err := cli.Flush(ctx); err != nil {
-		return nil, err
-	}
-	return reqRes.Response.GetInsertTx(), cli.Error()
-}
-
-func (cli *socketClient) ReapTxs(ctx context.Context, req *types.RequestReapTxs) (*types.ResponseReapTxs, error) {
-	reqRes, err := cli.queueRequest(ctx, types.ToRequestReapTxs(req))
-	if err != nil {
-		return nil, err
-	}
-	if err := cli.Flush(ctx); err != nil {
-		return nil, err
-	}
-	return reqRes.Response.GetReapTxs(), cli.Error()
 }
 
 func (cli *socketClient) Query(ctx context.Context, req *types.RequestQuery) (*types.ResponseQuery, error) {

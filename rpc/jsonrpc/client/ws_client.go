@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -31,15 +30,12 @@ const (
 // the remote server.
 //
 // WSClient is safe for concurrent use by multiple goroutines.
-type WSClient struct {
+type WSClient struct { //nolint: maligned
 	conn *websocket.Conn
 
 	Address  string // IP:PORT or /path/to/socket
 	Endpoint string // /websocket/url/endpoint
-	Username string
-	Password string
-
-	Dialer func(string, string) (net.Conn, error)
+	Dialer   func(string, string) (net.Conn, error)
 
 	// Single user facing channel to read RPCResponses from, closed only when the
 	// client is being stopped.
@@ -100,25 +96,16 @@ func NewWS(remoteAddr, endpoint string, options ...func(*WSClient)) (*WSClient, 
 		parsedURL.Scheme = protoWS
 	}
 
-	// extract username and password from URL if any
-	username := ""
-	password := ""
-	if parsedURL.User.String() != "" {
-		username = parsedURL.User.Username()
-		password, _ = parsedURL.User.Password()
-	}
-
 	dialFn, err := makeHTTPDialer(remoteAddr)
 	if err != nil {
 		return nil, err
 	}
 
 	c := &WSClient{
-		Address:  parsedURL.GetTrimmedHostWithPath(),
-		Username: username,
-		Password: password,
-		Dialer:   dialFn,
-		Endpoint: endpoint,
+		Address:              parsedURL.GetTrimmedHostWithPath(),
+		Dialer:               dialFn,
+		Endpoint:             endpoint,
+		PingPongLatencyTimer: metrics.NewTimer(),
 
 		maxReconnectAttempts: defaultMaxReconnectAttempts,
 		readWait:             defaultReadWait,
@@ -189,7 +176,6 @@ func (c *WSClient) OnStart() error {
 	}
 
 	c.ResponsesCh = make(chan types.RPCResponse)
-	c.PingPongLatencyTimer = metrics.NewTimer()
 
 	c.send = make(chan types.RPCRequest)
 	// 1 additional error may come from the read/write
@@ -247,7 +233,7 @@ func (c *WSClient) Send(ctx context.Context, request types.RPCRequest) error {
 }
 
 // Call enqueues a call request onto the Send queue. Requests are JSON encoded.
-func (c *WSClient) Call(ctx context.Context, method string, params map[string]any) error {
+func (c *WSClient) Call(ctx context.Context, method string, params map[string]interface{}) error {
 	request, err := types.MapToRequest(c.nextRequestID(), method, params)
 	if err != nil {
 		return err
@@ -256,8 +242,8 @@ func (c *WSClient) Call(ctx context.Context, method string, params map[string]an
 }
 
 // CallWithArrayParams enqueues a call request onto the Send queue. Params are
-// in a form of array (e.g. []any{"abcd"}). Requests are JSON encoded.
-func (c *WSClient) CallWithArrayParams(ctx context.Context, method string, params []any) error {
+// in a form of array (e.g. []interface{}{"abcd"}). Requests are JSON encoded.
+func (c *WSClient) CallWithArrayParams(ctx context.Context, method string, params []interface{}) error {
 	request, err := types.ArrayToRequest(c.nextRequestID(), method, params)
 	if err != nil {
 		return err
@@ -281,12 +267,6 @@ func (c *WSClient) dial() error {
 		Proxy:   http.ProxyFromEnvironment,
 	}
 	rHeader := http.Header{}
-
-	// Set basic auth header if username and password are provided
-	if c.Username != "" && c.Password != "" {
-		rHeader.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.Username+":"+c.Password)))
-	}
-
 	conn, _, err := dialer.Dial(c.protocol+"://"+c.Address+c.Endpoint, rHeader) //nolint:bodyclose
 	if err != nil {
 		return err
@@ -472,7 +452,6 @@ func (c *WSClient) readRoutine() {
 		// ignore error; it will trigger in tests
 		// likely because it's closing an already closed connection
 		// }
-		c.PingPongLatencyTimer.Stop()
 		c.wg.Done()
 	}()
 
@@ -549,20 +528,20 @@ func (c *WSClient) readRoutine() {
 // Subscribe to a query. Note the server must have a "subscribe" route
 // defined.
 func (c *WSClient) Subscribe(ctx context.Context, query string) error {
-	params := map[string]any{"query": query}
+	params := map[string]interface{}{"query": query}
 	return c.Call(ctx, "subscribe", params)
 }
 
 // Unsubscribe from a query. Note the server must have a "unsubscribe" route
 // defined.
 func (c *WSClient) Unsubscribe(ctx context.Context, query string) error {
-	params := map[string]any{"query": query}
+	params := map[string]interface{}{"query": query}
 	return c.Call(ctx, "unsubscribe", params)
 }
 
 // UnsubscribeAll from all. Note the server must have a "unsubscribe_all" route
 // defined.
 func (c *WSClient) UnsubscribeAll(ctx context.Context) error {
-	params := map[string]any{}
+	params := map[string]interface{}{}
 	return c.Call(ctx, "unsubscribe_all", params)
 }

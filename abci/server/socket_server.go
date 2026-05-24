@@ -104,7 +104,7 @@ func (s *SocketServer) rmConn(connID int) error {
 
 	conn, ok := s.conns[connID]
 	if !ok {
-		return ErrConnectionDoesNotExist{ConnID: connID}
+		return fmt.Errorf("connection %d does not exist", connID)
 	}
 
 	delete(s.conns, connID)
@@ -161,14 +161,13 @@ func (s *SocketServer) waitForClose(closeConn chan error, connID int) {
 
 // Read requests from conn and deal with them
 func (s *SocketServer) handleRequests(closeConn chan error, conn io.Reader, responses chan<- *types.Response) {
-	bufReader := bufio.NewReader(conn)
-
-	locked := false // true only while appMtx is held inside the loop
+	var count int
+	var bufReader = bufio.NewReader(conn)
 
 	defer func() {
 		// make sure to recover from any app-related panics to allow proper socket cleanup.
 		// In the case of a panic, we do not notify the client by passing an exception so
-		// presume that the client is still running and retrying to connect
+		// presume that the client is still running and retying to connect
 		r := recover()
 		if r != nil {
 			const size = 64 << 10
@@ -179,15 +178,13 @@ func (s *SocketServer) handleRequests(closeConn chan error, conn io.Reader, resp
 				fmt.Fprintln(os.Stderr, err)
 			}
 			closeConn <- err
-		}
-		if locked {
 			s.appMtx.Unlock()
 		}
 	}()
 
 	for {
 
-		req := &types.Request{}
+		var req = &types.Request{}
 		err := types.ReadMessage(bufReader, req)
 		if err != nil {
 			if err == io.EOF {
@@ -198,7 +195,7 @@ func (s *SocketServer) handleRequests(closeConn chan error, conn io.Reader, resp
 			return
 		}
 		s.appMtx.Lock()
-		locked = true
+		count++
 		resp, err := s.handleRequest(context.TODO(), req)
 		if err != nil {
 			// any error either from the application or because of an unknown request
@@ -209,7 +206,6 @@ func (s *SocketServer) handleRequests(closeConn chan error, conn io.Reader, resp
 			responses <- resp
 		}
 		s.appMtx.Unlock()
-		locked = false
 	}
 }
 
@@ -305,15 +301,16 @@ func (s *SocketServer) handleRequest(ctx context.Context, req *types.Request) (*
 		}
 		return types.ToResponseVerifyVoteExtension(res), nil
 	default:
-		return nil, ErrUnknownRequest{Request: *req}
+		return nil, fmt.Errorf("unknown request from client: %T", req)
 	}
 }
 
 // Pull responses from 'responses' and write them to conn.
 func (s *SocketServer) handleResponses(closeConn chan error, conn io.Writer, responses <-chan *types.Response) {
-	bufWriter := bufio.NewWriter(conn)
+	var count int
+	var bufWriter = bufio.NewWriter(conn)
 	for {
-		res := <-responses
+		var res = <-responses
 		err := types.WriteMessage(res, bufWriter)
 		if err != nil {
 			closeConn <- fmt.Errorf("error writing message: %w", err)
@@ -333,5 +330,6 @@ func (s *SocketServer) handleResponses(closeConn chan error, conn io.Writer, res
 		if e, ok := res.Value.(*types.Response_Exception); ok {
 			closeConn <- errors.New(e.Exception.Error)
 		}
+		count++
 	}
 }

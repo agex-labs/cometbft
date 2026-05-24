@@ -11,10 +11,8 @@ import (
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const (
-	keyPrefix      = "a="
-	maxPayloadSize = 4 * 1024 * 1024
-)
+const keyPrefix = "a="
+const maxPayloadSize = 4 * 1024 * 1024
 
 // NewBytes generates a new payload and returns the encoded representation of
 // the payload as a slice of bytes. NewBytes uses the fields on the Options
@@ -53,7 +51,7 @@ func NewBytes(p *Payload) ([]byte, error) {
 	return append([]byte(keyPrefix), h...), nil
 }
 
-// FromBytes extracts a payload from the byte representation of the payload.
+// FromBytes extracts a paylod from the byte representation of the payload.
 // FromBytes leaves the padding untouched, returning it to the caller to handle
 // or discard per their preference.
 func FromBytes(b []byte) (*Payload, error) {
@@ -88,7 +86,7 @@ func MaxUnpaddedSize() (int, error) {
 }
 
 // CalculateUnpaddedSize calculates the size of the passed in payload for the
-// purpose of determining how much padding to add to reach the target size.
+// purpose of determining how much padding to add to add to reach the target size.
 // CalculateUnpaddedSize returns an error if the payload Padding field is longer than 1.
 func CalculateUnpaddedSize(p *Payload) (int, error) {
 	if len(p.Padding) != 1 {

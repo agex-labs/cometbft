@@ -67,7 +67,7 @@ func (tr *TestReactor) GetChannels() []*conn.ChannelDescriptor {
 
 func (tr *TestReactor) AddPeer(Peer) {}
 
-func (tr *TestReactor) RemovePeer(Peer, any) {}
+func (tr *TestReactor) RemovePeer(Peer, interface{}) {}
 
 func (tr *TestReactor) Receive(e Envelope) {
 	if tr.logMessages {
@@ -117,10 +117,12 @@ func initSwitchFunc(_ int, sw *Switch) *Switch {
 func TestSwitches(t *testing.T) {
 	s1, s2 := MakeSwitchPair(initSwitchFunc)
 	t.Cleanup(func() {
-		if err := s2.Stop(); err != nil {
+		if err := s1.Stop(); err != nil {
 			t.Error(err)
 		}
-		if err := s1.Stop(); err != nil {
+	})
+	t.Cleanup(func() {
+		if err := s2.Stop(); err != nil {
 			t.Error(err)
 		}
 	})
@@ -154,28 +156,21 @@ func TestSwitches(t *testing.T) {
 			},
 		},
 	}
-	// Test BroadcastAsync and TryBroadcast on different channels in parallel.
-	// We have no channel capacity concerns, as each broadcast is on a distinct channel
-	s1.BroadcastAsync(Envelope{ChannelID: byte(0x00), Message: ch0Msg})
-	s1.BroadcastAsync(Envelope{ChannelID: byte(0x01), Message: ch1Msg})
-	s1.TryBroadcast(Envelope{ChannelID: byte(0x02), Message: ch2Msg})
-
-	getReactor := func(name string) *TestReactor {
-		r, ok := s2.Reactor(name)
-		require.True(t, ok)
-
-		tr, ok := r.(*TestReactor)
-		require.True(t, ok)
-
-		return tr
-	}
-
-	reactorFoo := getReactor("foo")
-	reactorBar := getReactor("bar")
-
-	assertMsgReceivedWithTimeout(t, ch0Msg, byte(0x00), reactorFoo, 200*time.Millisecond, 5*time.Second)
-	assertMsgReceivedWithTimeout(t, ch1Msg, byte(0x01), reactorFoo, 200*time.Millisecond, 5*time.Second)
-	assertMsgReceivedWithTimeout(t, ch2Msg, byte(0x02), reactorBar, 200*time.Millisecond, 5*time.Second)
+	s1.Broadcast(Envelope{ChannelID: byte(0x00), Message: ch0Msg})
+	s1.Broadcast(Envelope{ChannelID: byte(0x01), Message: ch1Msg})
+	s1.Broadcast(Envelope{ChannelID: byte(0x02), Message: ch2Msg})
+	assertMsgReceivedWithTimeout(t,
+		ch0Msg,
+		byte(0x00),
+		s2.Reactor("foo").(*TestReactor), 200*time.Millisecond, 5*time.Second)
+	assertMsgReceivedWithTimeout(t,
+		ch1Msg,
+		byte(0x01),
+		s2.Reactor("foo").(*TestReactor), 200*time.Millisecond, 5*time.Second)
+	assertMsgReceivedWithTimeout(t,
+		ch2Msg,
+		byte(0x02),
+		s2.Reactor("bar").(*TestReactor), 200*time.Millisecond, 5*time.Second)
 }
 
 func assertMsgReceivedWithTimeout(
@@ -187,16 +182,10 @@ func assertMsgReceivedWithTimeout(
 	timeout time.Duration,
 ) {
 	ticker := time.NewTicker(checkPeriod)
-	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ticker.C:
 			msgs := reactor.getMsgs(channel)
-			if len(msgs) == 0 {
-				t.Fatalf("expected 1 message in channel %v, got %v", channel, len(msgs))
-			}
-
 			expectedBytes, err := proto.Marshal(msgs[0].Contents)
 			require.NoError(t, err)
 			gotBytes, err := proto.Marshal(msg)
@@ -451,11 +440,11 @@ func TestSwitchStopPeerForError(t *testing.T) {
 		return initSwitchFunc(i, sw)
 	})
 
-	assert.Len(t, sw1.Peers().Copy(), 1)
+	assert.Equal(t, len(sw1.Peers().List()), 1)
 	assert.EqualValues(t, 1, peersMetricValue())
 
 	// send messages to the peer from sw1
-	p := sw1.Peers().Copy()[0]
+	p := sw1.Peers().List()[0]
 	p.Send(Envelope{
 		ChannelID: 0x1,
 		Message:   &p2pproto.Message{},
@@ -472,7 +461,7 @@ func TestSwitchStopPeerForError(t *testing.T) {
 	// now call StopPeerForError explicitly, eg. from a reactor
 	sw1.StopPeerForError(p, fmt.Errorf("some err"))
 
-	require.Empty(t, len(sw1.Peers().Copy()), 0)
+	assert.Equal(t, len(sw1.Peers().List()), 0)
 	assert.EqualValues(t, 0, peersMetricValue())
 }
 
@@ -498,7 +487,7 @@ func TestSwitchReconnectsToOutboundPersistentPeer(t *testing.T) {
 	require.Nil(t, err)
 	require.NotNil(t, sw.Peers().Get(rp.ID()))
 
-	p := sw.Peers().Copy()[0]
+	p := sw.Peers().List()[0]
 	err = p.(*peer).CloseConn()
 	require.NoError(t, err)
 
@@ -521,7 +510,7 @@ func TestSwitchReconnectsToOutboundPersistentPeer(t *testing.T) {
 	conf.TestDialFail = true // will trigger a reconnect
 	err = sw.addOutboundPeerWithConfig(rp.Addr(), conf)
 	require.NotNil(t, err)
-	// DialPeerWithAddress - sw.peerConfig resets the dialer
+	// DialPeerWithAddres - sw.peerConfig resets the dialer
 	waitUntilSwitchHasAtLeastNPeers(sw, 2)
 	assert.Equal(t, 2, sw.Peers().Size())
 }
@@ -553,44 +542,6 @@ func TestSwitchReconnectsToInboundPersistentPeer(t *testing.T) {
 
 	waitUntilSwitchHasAtLeastNPeers(sw, 1)
 	assert.Equal(t, 1, sw.Peers().Size())
-}
-
-func TestSwitchReconnectsAfterTransientError(t *testing.T) {
-	// ARRANGE
-	// Given a switch
-	sw := MakeSwitch(cfg, 1, initSwitchFunc)
-	err := sw.Start()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sw.Stop() })
-
-	// Given a non-persistent peer
-	rp := &remotePeer{PrivKey: ed25519.GenPrivKey(), Config: cfg}
-	rp.Start()
-	defer rp.Stop()
-
-	err = sw.DialPeerWithAddress(rp.Addr())
-	require.NoError(t, err)
-
-	waitUntilSwitchHasAtLeastNPeers(sw, 1)
-
-	p := sw.Peers().Get(rp.ID())
-	require.NotNil(t, p)
-	require.False(t, p.IsPersistent())
-
-	// ACT
-	sw.StopPeerForError(p, &ErrorTransient{Err: errors.New("transient reactor error")})
-
-	// ASSERT
-	waitUntilSwitchHasAtLeastNPeers(sw, 1)
-
-	// old peer instance is stopped
-	require.False(t, p.IsRunning())
-
-	// but new peer instance is running
-	pNew := sw.Peers().Get(rp.ID())
-	require.NotNil(t, pNew)
-	require.NotEqual(t, p, pNew)
-	require.True(t, pNew.IsRunning())
 }
 
 func TestSwitchDialPeersAsync(t *testing.T) {
@@ -631,6 +582,7 @@ func TestSwitchFullConnectivity(t *testing.T) {
 	switches := MakeConnectedSwitches(cfg, 3, initSwitchFunc, Connect2Switches)
 	defer func() {
 		for _, sw := range switches {
+			sw := sw
 			t.Cleanup(func() {
 				if err := sw.Stop(); err != nil {
 					t.Error(err)
@@ -794,7 +746,7 @@ type mockReactor struct {
 	initCalledBeforeRemoveFinished uint32
 }
 
-func (r *mockReactor) RemovePeer(Peer, any) {
+func (r *mockReactor) RemovePeer(Peer, interface{}) {
 	atomic.StoreUint32(&r.removePeerInProgress, 1)
 	defer atomic.StoreUint32(&r.removePeerInProgress, 0)
 	time.Sleep(100 * time.Millisecond)
@@ -857,149 +809,63 @@ func TestSwitchInitPeerIsNotCalledBeforeRemovePeer(t *testing.T) {
 	assert.False(t, reactor.InitCalledBeforeRemoveFinished())
 }
 
-func makeSwitchForBenchmark(b *testing.B) *Switch {
-	b.Helper()
-	s1, s2 := MakeSwitchPair(initSwitchFunc)
+func BenchmarkSwitchBroadcast(b *testing.B) {
+	s1, s2 := MakeSwitchPair(func(i int, sw *Switch) *Switch {
+		// Make bar reactors of bar channels each
+		sw.AddReactor("foo", NewTestReactor([]*conn.ChannelDescriptor{
+			{ID: byte(0x00), Priority: 10},
+			{ID: byte(0x01), Priority: 10},
+		}, false))
+		sw.AddReactor("bar", NewTestReactor([]*conn.ChannelDescriptor{
+			{ID: byte(0x02), Priority: 10},
+			{ID: byte(0x03), Priority: 10},
+		}, false))
+		return sw
+	})
+
 	b.Cleanup(func() {
-		if err := s2.Stop(); err != nil {
-			b.Error(err)
-		}
 		if err := s1.Stop(); err != nil {
 			b.Error(err)
 		}
 	})
+
+	b.Cleanup(func() {
+		if err := s2.Stop(); err != nil {
+			b.Error(err)
+		}
+	})
+
 	// Allow time for goroutines to boot up
 	time.Sleep(1 * time.Second)
-	return s1
-}
-
-func BenchmarkSwitchBroadcast(b *testing.B) {
-	sw := makeSwitchForBenchmark(b)
-	chMsg := &p2pproto.PexAddrs{
-		Addrs: []p2pproto.NetAddress{
-			{
-				ID: "1",
-			},
-		},
-	}
 
 	b.ResetTimer()
+
+	numSuccess, numFailure := 0, 0
 
 	// Send random message from foo channel to another
 	for i := 0; i < b.N; i++ {
 		chID := byte(i % 4)
-		sw.BroadcastAsync(Envelope{ChannelID: chID, Message: chMsg})
-	}
-}
-
-func BenchmarkSwitchTryBroadcast(b *testing.B) {
-	sw := makeSwitchForBenchmark(b)
-	chMsg := &p2pproto.PexAddrs{
-		Addrs: []p2pproto.NetAddress{
-			{
-				ID: "1",
-			},
-		},
+		successChan := s1.Broadcast(Envelope{ChannelID: chID})
+		for s := range successChan {
+			if s {
+				numSuccess++
+			} else {
+				numFailure++
+			}
+		}
 	}
 
-	b.ResetTimer()
-
-	// Send random message from foo channel to another
-	for i := 0; i < b.N; i++ {
-		chID := byte(i % 4)
-		sw.TryBroadcast(Envelope{ChannelID: chID, Message: chMsg})
-	}
+	b.Logf("success: %v, failure: %v", numSuccess, numFailure)
 }
 
 func TestSwitchRemovalErr(t *testing.T) {
-	sw1, sw2 := MakeSwitchPair(initSwitchFunc)
-
-	require.Len(t, sw1.Peers().Copy(), 1)
-	p := sw1.Peers().Copy()[0]
+	sw1, sw2 := MakeSwitchPair(func(i int, sw *Switch) *Switch {
+		return initSwitchFunc(i, sw)
+	})
+	assert.Equal(t, len(sw1.Peers().List()), 1)
+	p := sw1.Peers().List()[0]
 
 	sw2.StopPeerForError(p, fmt.Errorf("peer should error"))
 
 	assert.Equal(t, sw2.peers.Add(p).Error(), ErrPeerRemoval{}.Error())
-}
-
-// filteringReactor is a mock reactor that optionally filters messages via the
-// MsgByteFilter implementation
-type filteringTestReactor struct {
-	*TestReactor
-	filterCalls atomic.Int32
-	rejectErr   error // if non-nil, FilterMsgBytes returns this for matching channel
-	channelID   byte
-}
-
-func newFilteringTestReactor(channels []*conn.ChannelDescriptor, channelID byte, rejectErr error) *filteringTestReactor {
-	return &filteringTestReactor{
-		TestReactor: NewTestReactor(channels, true),
-		channelID:   channelID,
-		rejectErr:   rejectErr,
-	}
-}
-
-func (r *filteringTestReactor) FilterMsgBytes(chID byte, _ Peer, _ []byte) error {
-	if chID != r.channelID {
-		return nil
-	}
-	r.filterCalls.Add(1)
-	return r.rejectErr
-}
-
-func TestSwitchMsgBytesFilter(t *testing.T) {
-	const filterChID = byte(0x00)
-
-	// s1 accepts all bytes and s2 rejects bytes on filterChID
-	makeReactor := func(i int) *filteringTestReactor {
-		var rejectErr error
-		if i == 1 {
-			rejectErr = errors.New("rejected by filter for test")
-		}
-		return newFilteringTestReactor(
-			[]*conn.ChannelDescriptor{
-				{ID: filterChID, Priority: 10, MessageType: &p2pproto.Message{}},
-			},
-			filterChID,
-			rejectErr,
-		)
-	}
-
-	reactors := make(map[int]*filteringTestReactor)
-
-	sw1, sw2 := MakeSwitchPair(func(i int, sw *Switch) *Switch {
-		sw.SetAddrBook(&AddrBookMock{
-			Addrs:    make(map[string]struct{}),
-			OurAddrs: make(map[string]struct{}),
-		})
-		r := makeReactor(i)
-		reactors[i] = r
-		sw.AddReactor("filterTest", r)
-		return sw
-	})
-	t.Cleanup(func() {
-		_ = sw1.Stop()
-		_ = sw2.Stop()
-	})
-
-	require.Equal(t, 1, sw1.Peers().Size())
-	require.Equal(t, 1, sw2.Peers().Size())
-
-	// s1 broadcasts on the rejected channel, s2's filter must drop the message
-	// before proto.Unmarshal and disconnect s1 via mconn._recover
-	msg := &p2pproto.PexAddrs{Addrs: []p2pproto.NetAddress{{ID: "1"}}}
-	sw1.BroadcastAsync(Envelope{ChannelID: filterChID, Message: msg})
-
-	// ensure s2's filter ran
-	require.Eventually(t, func() bool {
-		return reactors[1].filterCalls.Load() >= 1
-	}, 5*time.Second, 50*time.Millisecond)
-
-	// Receive was never called (rejection happened before unmarshal)
-	require.Empty(t, reactors[1].getMsgs(filterChID))
-
-	// s2 dropped s1
-	require.Eventually(t, func() bool {
-		return sw2.Peers().Size() == 0
-	}, 5*time.Second, 50*time.Millisecond)
 }

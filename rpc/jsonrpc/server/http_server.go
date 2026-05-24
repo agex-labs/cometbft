@@ -3,11 +3,9 @@ package server
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -34,19 +32,16 @@ type Config struct {
 	MaxBodyBytes int64
 	// mirrors http.Server#MaxHeaderBytes
 	MaxHeaderBytes int
-	// maximum number of requests in a batch request
-	MaxRequestBatchSize int
 }
 
 // DefaultConfig returns a default configuration.
 func DefaultConfig() *Config {
 	return &Config{
-		MaxOpenConnections:  0, // unlimited
-		ReadTimeout:         10 * time.Second,
-		WriteTimeout:        10 * time.Second,
-		MaxBodyBytes:        int64(1000000), // 1MB
-		MaxHeaderBytes:      1 << 20,        // same as the net/http default
-		MaxRequestBatchSize: 10,             // default to max 10 requests per batch
+		MaxOpenConnections: 0, // unlimited
+		ReadTimeout:        10 * time.Second,
+		WriteTimeout:       10 * time.Second,
+		MaxBodyBytes:       int64(1000000), // 1MB
+		MaxHeaderBytes:     1 << 20,        // same as the net/http default
 	}
 }
 
@@ -58,7 +53,7 @@ func DefaultConfig() *Config {
 func Serve(listener net.Listener, handler http.Handler, logger log.Logger, config *Config) error {
 	logger.Info("serve", "msg", log.NewLazySprintf("Starting RPC HTTP server on %s", listener.Addr()))
 	s := &http.Server{
-		Handler:           PreChecksHandler(RecoverAndLogHandler(defaultHandler{h: handler}, logger), config),
+		Handler:           RecoverAndLogHandler(maxBytesHandler{h: handler, n: config.MaxBodyBytes}, logger),
 		ReadTimeout:       config.ReadTimeout,
 		ReadHeaderTimeout: config.ReadTimeout,
 		WriteTimeout:      config.WriteTimeout,
@@ -69,7 +64,7 @@ func Serve(listener net.Listener, handler http.Handler, logger log.Logger, confi
 	return err
 }
 
-// ServeTLS creates a http.Server and calls ServeTLS with the given listener,
+// Serve creates a http.Server and calls ServeTLS with the given listener,
 // certFile and keyFile. It wraps handler with RecoverAndLogHandler and a
 // handler, which limits the max body size to config.MaxBodyBytes.
 //
@@ -84,7 +79,7 @@ func ServeTLS(
 	logger.Info("serve tls", "msg", log.NewLazySprintf("Starting RPC HTTPS server on %s (cert: %q, key: %q)",
 		listener.Addr(), certFile, keyFile))
 	s := &http.Server{
-		Handler:           PreChecksHandler(RecoverAndLogHandler(defaultHandler{h: handler}, logger), config),
+		Handler:           RecoverAndLogHandler(maxBytesHandler{h: handler, n: config.MaxBodyBytes}, logger),
 		ReadTimeout:       config.ReadTimeout,
 		ReadHeaderTimeout: config.ReadTimeout,
 		WriteTimeout:      config.WriteTimeout,
@@ -138,7 +133,7 @@ type httpHeader struct {
 }
 
 func writeRPCResponseHTTP(w http.ResponseWriter, headers []httpHeader, res ...types.RPCResponse) error {
-	var v any
+	var v interface{}
 	if len(res) == 1 {
 		v = res[0]
 	} else {
@@ -176,7 +171,7 @@ func RecoverAndLogHandler(handler http.Handler, logger log.Logger) http.Handler 
 			// to avoid any further panics. However, we try to return a 500, since it otherwise
 			// defaults to 200 and there is no other way to terminate the connection. If that
 			// should panic for whatever reason then the Go HTTP server will handle it and
-			// terminate the connection - panicking is the de-facto and only way to get the Go HTTP
+			// terminate the connection - panicing is the de-facto and only way to get the Go HTTP
 			// server to terminate the request and close the connection/stream:
 			// https://github.com/golang/go/issues/17790#issuecomment-258481416
 			if e := recover(); e != nil {
@@ -251,11 +246,13 @@ func (w *responseWriterWrapper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.ResponseWriter.(http.Hijacker).Hijack()
 }
 
-type defaultHandler struct {
+type maxBytesHandler struct {
 	h http.Handler
+	n int64
 }
 
-func (h defaultHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (h maxBytesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, h.n)
 	h.h.ServeHTTP(w, r)
 }
 
@@ -279,51 +276,4 @@ func Listen(addr string, maxOpenConnections int) (listener net.Listener, err err
 	}
 
 	return listener, nil
-}
-
-// Middleware
-
-// PreChecksHandler is a middleware function that checks the size of batch requests and returns an error
-// if it exceeds the maximum configured size. It also checks if the request body is not greater than the
-// configured maximum request body bytes limit.
-func PreChecksHandler(next http.Handler, config *Config) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// ensure that the current request body bytes is not greater than the configured maximum request body bytes
-		r.Body = http.MaxBytesReader(w, r.Body, config.MaxBodyBytes)
-
-		// if maxBatchSize is 0 then don't constraint the limit of requests per batch
-		// It cannot be negative because the config.toml validation requires it to be
-		// greater than or equal to 0
-		if config.MaxRequestBatchSize > 0 {
-			var requests []types.RPCRequest
-			var responses []types.RPCResponse
-			var err error
-
-			data, err := io.ReadAll(r.Body)
-			if err != nil {
-				res := types.RPCInvalidRequestError(nil, fmt.Errorf("error reading request body: %w", err))
-				_ = WriteRPCResponseHTTPError(w, http.StatusBadRequest, res)
-				return
-			}
-
-			err = json.Unmarshal(data, &requests)
-			// if no err it means multiple requests, check if the number of request exceeds
-			// the maximum batch size configured
-			if err == nil {
-				// if the number of requests in batch exceed the maximum configured then return an error
-				if len(requests) > config.MaxRequestBatchSize {
-					res := types.RPCInvalidRequestError(nil, fmt.Errorf("batch request exceeds maximum (%d) allowed number of requests", config.MaxRequestBatchSize))
-					responses = append(responses, res)
-					_ = WriteRPCResponseHTTP(w, responses...)
-					return
-				}
-			}
-
-			// ensure the request body can be read again by other handlers
-			r.Body = io.NopCloser(bytes.NewBuffer(data))
-		}
-
-		// next handler
-		next.ServeHTTP(w, r)
-	})
 }

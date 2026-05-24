@@ -36,21 +36,13 @@ func ParseConfig(cmd *cobra.Command) (*cfg.Config, error) {
 	}
 
 	var home string
-
-	cmtHome := os.Getenv("CMTHOME")
-	tmHome := os.Getenv("TMHOME")
-
-	switch {
-	case cmtHome != "":
-		home = cmtHome
-
-	case tmHome != "":
+	if os.Getenv("CMTHOME") != "" {
+		home = os.Getenv("CMTHOME")
+	} else if os.Getenv("TMHOME") != "" {
 		// XXX: Deprecated.
-		home = tmHome
+		home = os.Getenv("TMHOME")
 		logger.Error("Deprecated environment variable TMHOME identified. CMTHOME should be used instead.")
-
-	default:
-		var err error
+	} else {
 		home, err = cmd.Flags().GetString(cli.HomeFlag)
 		if err != nil {
 			return nil, err

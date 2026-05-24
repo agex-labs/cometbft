@@ -2,6 +2,7 @@ package abcicli
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/cometbft/cometbft/abci/types"
@@ -13,8 +14,6 @@ const (
 	dialRetryIntervalSeconds = 3
 	echoRetryIntervalSeconds = 1
 )
-
-type lockFreeCallCtxKey struct{}
 
 //go:generate ../../scripts/mockery_generate.sh Client
 
@@ -53,7 +52,7 @@ func NewClient(addr, transport string, mustConnect bool) (client Client, err err
 	case "grpc":
 		client = NewGRPCClient(addr, mustConnect)
 	default:
-		err = ErrUnknownAbciTransport{Transport: transport}
+		err = fmt.Errorf("unknown abci transport %s", transport)
 	}
 	return
 }
@@ -87,7 +86,7 @@ func NewReqRes(req *types.Request) *ReqRes {
 	}
 }
 
-// Sets the callback. If reqRes is already done, it will call the cb
+// Sets sets the callback. If reqRes is already done, it will call the cb
 // immediately. Note, reqRes.cb should not change if reqRes.done and only one
 // callback is supported.
 func (r *ReqRes) SetCallback(cb func(res *types.Response)) {
@@ -131,14 +130,4 @@ func waitGroup1() (wg *sync.WaitGroup) {
 	wg = &sync.WaitGroup{}
 	wg.Add(1)
 	return
-}
-
-// LockFreeContext indicates that the caller expects the call NOT to acquire the lock.
-func LockFreeContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, lockFreeCallCtxKey{}, true)
-}
-
-// IsLockFreeContext checks for LockFreeContext.
-func IsLockFreeContext(ctx context.Context) bool {
-	return ctx.Value(lockFreeCallCtxKey{}) != nil
 }

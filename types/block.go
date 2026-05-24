@@ -29,7 +29,7 @@ const (
 	MaxHeaderBytes int64 = 626
 
 	// MaxOverheadForBlock - maximum overhead to encode a block (up to
-	// MaxBlockSizeBytes in size) not including its parts except Data.
+	// MaxBlockSizeBytes in size) not including it's parts except Data.
 	// This means it also excludes the overhead for individual transactions.
 	//
 	// Uvarint length of MaxBlockSizeBytes: 4 bytes
@@ -43,11 +43,10 @@ const (
 type Block struct {
 	mtx cmtsync.Mutex
 
-	verifiedHash cmtbytes.HexBytes // Verified block hash (not included in the struct hash)
-	Header       `json:"header"`
-	Data         `json:"data"`
-	Evidence     EvidenceData `json:"evidence"`
-	LastCommit   *Commit      `json:"last_commit"`
+	Header     `json:"header"`
+	Data       `json:"data"`
+	Evidence   EvidenceData `json:"evidence"`
+	LastCommit *Commit      `json:"last_commit"`
 }
 
 // ValidateBasic performs basic validation that doesn't involve state data.
@@ -131,13 +130,8 @@ func (b *Block) Hash() cmtbytes.HexBytes {
 	if b.LastCommit == nil {
 		return nil
 	}
-	if b.verifiedHash != nil {
-		return b.verifiedHash
-	}
 	b.fillHeader()
-	hash := b.Header.Hash()
-	b.verifiedHash = hash
-	return hash
+	return b.Header.Hash()
 }
 
 // MakePartSet returns a PartSet containing parts of a serialized block.
@@ -243,7 +237,7 @@ func (b *Block) ToProto() (*cmtproto.Block, error) {
 	return pb, nil
 }
 
-// BlockFromProto sets a protobuf Block to the given pointer.
+// FromProto sets a protobuf Block to the given pointer.
 // It returns an error if the block is invalid.
 func BlockFromProto(bp *cmtproto.Block) (*Block, error) {
 	if bp == nil {
@@ -347,7 +341,7 @@ type Header struct {
 	ConsensusHash      cmtbytes.HexBytes `json:"consensus_hash"`       // consensus params for current block
 	AppHash            cmtbytes.HexBytes `json:"app_hash"`             // state after txs from the previous block
 	// root hash of all results from the txs from the previous block
-	// see `DeterministicExecTxResult` to understand which parts of a tx is hashed into here
+	// see `deterministicExecTxResult` to understand which parts of a tx is hashed into here
 	LastResultsHash cmtbytes.HexBytes `json:"last_results_hash"`
 
 	// consensus info
@@ -542,7 +536,7 @@ func (h *Header) ToProto() *cmtproto.Header {
 	}
 }
 
-// HeaderFromProto sets a protobuf Header to the given pointer.
+// FromProto sets a protobuf Header to the given pointer.
 // It returns an error if the header is invalid.
 func HeaderFromProto(ph *cmtproto.Header) (Header, error) {
 	if ph == nil {
@@ -560,6 +554,7 @@ func HeaderFromProto(ph *cmtproto.Header) (Header, error) {
 	h.ChainID = ph.ChainID
 	h.Height = ph.Height
 	h.Time = ph.Time
+	h.Height = ph.Height
 	h.LastBlockID = *bi
 	h.ValidatorsHash = ph.ValidatorsHash
 	h.NextValidatorsHash = ph.NextValidatorsHash
@@ -589,16 +584,11 @@ const (
 )
 
 const (
-	// MaxCommitOverheadBytes is the max size of commit without any commitSigs -> 82 for BlockID, 8 for Height, 4 for Round.
+	// Max size of commit without any commitSigs -> 82 for BlockID, 8 for Height, 4 for Round.
 	MaxCommitOverheadBytes int64 = 94
-
-	// 4 bytes for field tags + 1 byte for signature LEN + 1 byte for
-	// validator address LEN + 1 byte for timestamp LEN.
-	maxCommitSigProtoEncOverhead = 4 + 1 + 1 + 1 + 3 // 3 ???
-	// MaxCommitSigBytes is the max commit sig size is made up of MaxSignatureSize (96) bytes for the
-	// signature, 20 bytes for the address, 1 byte for the flag and 14 bytes for
-	// the timestamp.
-	MaxCommitSigBytes = 131 + maxCommitSigProtoEncOverhead
+	// Commit sig size is made up of 64 bytes for the signature, 20 bytes for the address,
+	// 1 byte for the flag and 14 bytes for the timestamp
+	MaxCommitSigBytes int64 = 109
 )
 
 // CommitSig is a part of the Vote included in a Commit.
@@ -610,10 +600,9 @@ type CommitSig struct {
 }
 
 func MaxCommitBytes(valCount int) int64 {
-	// 1 byte field tag + 1 byte LEN + 1 byte ???
-	const protoRepeatedFieldLenOverhead int64 = 3
 	// From the repeated commit sig field
-	return MaxCommitOverheadBytes + ((MaxCommitSigBytes + protoRepeatedFieldLenOverhead) * int64(valCount))
+	var protoEncodingOverhead int64 = 2
+	return MaxCommitOverheadBytes + ((MaxCommitSigBytes + protoEncodingOverhead) * int64(valCount))
 }
 
 // NewCommitSigAbsent returns new CommitSig with BlockIDFlagAbsent. Other
@@ -624,7 +613,7 @@ func NewCommitSigAbsent() CommitSig {
 	}
 }
 
-// String returns a string representation of CommitSig.
+// CommitSig returns a string representation of CommitSig.
 //
 // 1. first 6 bytes of signature
 // 2. first 6 bytes of validator address
@@ -771,7 +760,7 @@ func (ecs ExtendedCommitSig) ValidateBasic() error {
 	return nil
 }
 
-// EnsureExtension validates that a vote extensions signature is present for
+// EnsureExtensions validates that a vote extensions signature is present for
 // this ExtendedCommitSig.
 func (ecs ExtendedCommitSig) EnsureExtension(extEnabled bool) error {
 	if extEnabled {
@@ -860,15 +849,6 @@ type Commit struct {
 	hash cmtbytes.HexBytes
 }
 
-// Clone creates a deep copy of this commit.
-func (commit *Commit) Clone() *Commit {
-	sigs := make([]CommitSig, len(commit.Signatures))
-	copy(sigs, commit.Signatures)
-	commCopy := *commit
-	commCopy.Signatures = sigs
-	return &commCopy
-}
-
 // GetVote converts the CommitSig for the given valIdx to a Vote. Commits do
 // not contain vote extensions, so the vote extension and vote extension
 // signature will not be present in the returned vote.
@@ -937,7 +917,7 @@ func (commit *Commit) ValidateBasic() error {
 	return nil
 }
 
-// Hash returns the hash of the commit.
+// Hash returns the hash of the commit
 func (commit *Commit) Hash() cmtbytes.HexBytes {
 	if commit == nil {
 		return nil
@@ -959,7 +939,7 @@ func (commit *Commit) Hash() cmtbytes.HexBytes {
 }
 
 // WrappedExtendedCommit wraps a commit as an ExtendedCommit.
-// The VoteExtension fields of the resulting value will be nil.
+// The VoteExtension fields of the resulting value will by nil.
 // Wrapping a Commit as an ExtendedCommit is useful when an API
 // requires an ExtendedCommit wire type but does not
 // need the VoteExtension data.
@@ -1022,7 +1002,7 @@ func (commit *Commit) ToProto() *cmtproto.Commit {
 	return c
 }
 
-// CommitFromProto sets a protobuf Commit to the given pointer.
+// FromProto sets a protobuf Commit to the given pointer.
 // It returns an error if the commit is invalid.
 func CommitFromProto(cp *cmtproto.Commit) (*Commit, error) {
 	if cp == nil {
@@ -1175,7 +1155,7 @@ func (ec *ExtendedCommit) Type() byte { return byte(cmtproto.PrecommitType) }
 // Implements VoteSetReader.
 func (ec *ExtendedCommit) GetHeight() int64 { return ec.Height }
 
-// GetRound returns round of the extended commit.
+// GetRound returns height of the extended commit.
 // Implements VoteSetReader.
 func (ec *ExtendedCommit) GetRound() int32 { return ec.Round }
 
@@ -1193,12 +1173,12 @@ func (ec *ExtendedCommit) Size() int {
 // Implements VoteSetReader.
 func (ec *ExtendedCommit) BitArray() *bits.BitArray {
 	if ec.bitArray == nil {
-		initialBitFn := func(i int) bool {
+		ec.bitArray = bits.NewBitArray(len(ec.ExtendedSignatures))
+		for i, extCommitSig := range ec.ExtendedSignatures {
 			// TODO: need to check the BlockID otherwise we could be counting conflicts,
 			//       not just the one with +2/3 !
-			return ec.ExtendedSignatures[i].BlockIDFlag != BlockIDFlagAbsent
+			ec.bitArray.SetIndex(i, extCommitSig.BlockIDFlag != BlockIDFlagAbsent)
 		}
-		ec.bitArray = bits.NewBitArrayFromFn(len(ec.ExtendedSignatures), initialBitFn)
 	}
 	return ec.bitArray
 }
@@ -1413,7 +1393,7 @@ func (data *EvidenceData) StringIndented(indent string) string {
 			evStrings[i] = fmt.Sprintf("... (%v total)", len(data.Evidence))
 			break
 		}
-		evStrings[i] = "Evidence:" + ev.String()
+		evStrings[i] = fmt.Sprintf("Evidence:%v", ev)
 	}
 	return fmt.Sprintf(`EvidenceData{
 %s  %v
@@ -1534,7 +1514,7 @@ func (blockID *BlockID) ToProto() cmtproto.BlockID {
 	}
 }
 
-// BlockIDFromProto sets a protobuf BlockID to the given pointer.
+// FromProto sets a protobuf BlockID to the given pointer.
 // It returns an error if the block id is invalid.
 func BlockIDFromProto(bID *cmtproto.BlockID) (*BlockID, error) {
 	if bID == nil {

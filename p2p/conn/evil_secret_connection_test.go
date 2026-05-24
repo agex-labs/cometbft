@@ -1,7 +1,6 @@
 package conn
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"io"
@@ -222,18 +221,12 @@ func (c *evilConn) signChallenge() []byte {
 
 	b := &buffer{}
 	c.secretConn = &SecretConnection{
-		conn:            b,
-		connWriter:      bufio.NewWriterSize(b, defaultWriteBufferSize),
-		connReader:      b,
-		recvBuffer:      nil,
-		recvNonce:       new([aeadNonceSize]byte),
-		sendNonce:       new([aeadNonceSize]byte),
-		recvAead:        recvAead,
-		sendAead:        sendAead,
-		recvFrame:       make([]byte, totalFrameSize),
-		recvSealedFrame: make([]byte, totalFrameSize+aeadSizeOverhead),
-		sendFrame:       make([]byte, totalFrameSize),
-		sendSealedFrame: make([]byte, totalFrameSize+aeadSizeOverhead),
+		conn:       b,
+		recvBuffer: nil,
+		recvNonce:  new([aeadNonceSize]byte),
+		sendNonce:  new([aeadNonceSize]byte),
+		recvAead:   recvAead,
+		sendAead:   sendAead,
 	}
 	c.buffer = b
 
@@ -258,9 +251,11 @@ func TestMakeSecretConnection(t *testing.T) {
 		{"share bad ethimeral key", newEvilConn(true, true, false, false), "wrong wireType"},
 		{"refuse to share auth signature", newEvilConn(true, false, false, false), "EOF"},
 		{"share bad auth signature", newEvilConn(true, false, true, true), "failed to decrypt SecretConnection"},
+		{"all good", newEvilConn(true, false, true, false), ""},
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			privKey := ed25519.GenPrivKey()
 			_, err := MakeSecretConnection(tc.conn, privKey)

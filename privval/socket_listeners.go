@@ -12,7 +12,7 @@ const (
 	defaultTimeoutAcceptSeconds = 3
 )
 
-// timeoutError can be used to check if an error returned from the net package
+// timeoutError can be used to check if an error returned from the netp package
 // was due to a timeout.
 type timeoutError interface {
 	Timeout() bool
@@ -78,7 +78,6 @@ func (ln *TCPListener) Accept() (net.Conn, error) {
 	timeoutConn := newTimeoutConn(tc, ln.timeoutReadWrite)
 	secretConn, err := p2pconn.MakeSecretConnection(timeoutConn, ln.secretConnKey)
 	if err != nil {
-		_ = timeoutConn.Close()
 		return nil, err
 	}
 
@@ -170,7 +169,7 @@ func newTimeoutConn(conn net.Conn, timeout time.Duration) *timeoutConn {
 func (c timeoutConn) Read(b []byte) (n int, err error) {
 	// Reset deadline
 	deadline := time.Now().Add(c.timeout)
-	err = c.SetReadDeadline(deadline)
+	err = c.Conn.SetReadDeadline(deadline)
 	if err != nil {
 		return
 	}
@@ -182,7 +181,7 @@ func (c timeoutConn) Read(b []byte) (n int, err error) {
 func (c timeoutConn) Write(b []byte) (n int, err error) {
 	// Reset deadline
 	deadline := time.Now().Add(c.timeout)
-	err = c.SetWriteDeadline(deadline)
+	err = c.Conn.SetWriteDeadline(deadline)
 	if err != nil {
 		return
 	}

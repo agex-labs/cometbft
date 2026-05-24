@@ -9,6 +9,7 @@ import (
 // Provider defines an API for manipulating the infrastructure of a
 // specific set of testnet infrastructure.
 type Provider interface {
+
 	// Setup generates any necessary configuration for the infrastructure
 	// provider during testnet setup.
 	Setup() error
@@ -21,7 +22,7 @@ type Provider interface {
 	// Stops the whole network
 	StopTestnet(context.Context) error
 
-	// Returns the provider's infrastructure data
+	// Returns the the provider's infrastructure data
 	GetInfrastructureData() *e2e.InfrastructureData
 }
 
@@ -30,7 +31,7 @@ type ProviderData struct {
 	InfrastructureData e2e.InfrastructureData
 }
 
-// Returns the provider's infrastructure data
+// Returns the the provider's infrastructure data
 func (pd ProviderData) GetInfrastructureData() *e2e.InfrastructureData {
 	return &pd.InfrastructureData
 }

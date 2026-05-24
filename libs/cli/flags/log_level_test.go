@@ -26,24 +26,21 @@ func TestParseLogLevel(t *testing.T) {
 			``,
 			`{"_msg":"Mesmero","level":"error","module":"mempool"}`,
 			`{"_msg":"Mind","level":"info","module":"state"}`, // if no default is given, assume info
-			``,
-		}},
+			``}},
 
 		{"mempool:error,*:debug", []string{
 			`{"_msg":"Kingpin","level":"debug","module":"wire"}`,
 			``,
 			`{"_msg":"Mesmero","level":"error","module":"mempool"}`,
 			`{"_msg":"Mind","level":"info","module":"state"}`,
-			`{"_msg":"Gideon","level":"debug"}`,
-		}},
+			`{"_msg":"Gideon","level":"debug"}`}},
 
 		{"*:debug,wire:none", []string{
 			``,
 			`{"_msg":"Kitty Pryde","level":"info","module":"mempool"}`,
 			`{"_msg":"Mesmero","level":"error","module":"mempool"}`,
 			`{"_msg":"Mind","level":"info","module":"state"}`,
-			`{"_msg":"Gideon","level":"debug"}`,
-		}},
+			`{"_msg":"Gideon","level":"debug"}`}},
 	}
 
 	for _, c := range correctLogLevels {
@@ -93,35 +90,5 @@ func TestParseLogLevel(t *testing.T) {
 		if _, err := cmtflags.ParseLogLevel(lvl, jsonLogger, defaultLogLevelValue); err == nil {
 			t.Fatalf("Expected %s to produce error", lvl)
 		}
-	}
-}
-
-func TestParseLogLevelWarn(t *testing.T) {
-	var buf bytes.Buffer
-	jsonLogger := log.NewTMJSONLoggerNoTS(&buf)
-
-	// *:warn should allow warn and error, but not info or debug
-	logger, err := cmtflags.ParseLogLevel("*:warn", jsonLogger, defaultLogLevelValue)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	buf.Reset()
-	logger.Info("should be filtered")
-	if have := strings.TrimSpace(buf.String()); have != "" {
-		t.Errorf("expected info to be filtered with *:warn, got %q", have)
-	}
-
-	buf.Reset()
-	logger.Warn("should pass", "key", "value")
-	want := `{"_msg":"should pass","key":"value","level":"warn"}`
-	if have := strings.TrimSpace(buf.String()); have != want {
-		t.Errorf("expected warn to pass with *:warn\nwant %q\nhave %q", want, have)
-	}
-
-	buf.Reset()
-	logger.Error("should also pass")
-	if have := strings.TrimSpace(buf.String()); !strings.Contains(have, "should also pass") {
-		t.Errorf("expected error to pass with *:warn, got %q", have)
 	}
 }

@@ -57,8 +57,7 @@ type peers interface {
 	Peers() p2p.IPeerSet
 }
 
-// A reactor that transitions from block sync or state sync to consensus mode.
-type syncReactor interface {
+type consensusReactor interface {
 	WaitSync() bool
 }
 
@@ -75,14 +74,9 @@ type Environment struct {
 	BlockStore       sm.BlockStore
 	EvidencePool     sm.EvidencePool
 	ConsensusState   Consensus
-	ConsensusReactor syncReactor
-	MempoolReactor   syncReactor
+	ConsensusReactor consensusReactor
 	P2PPeers         peers
 	P2PTransport     transport
-
-	// see config/config.go
-	// (run blocksync + consensus simultaneously)
-	IsAdaptiveSync bool
 
 	// objects
 	PubKey       crypto.PubKey

@@ -105,13 +105,12 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-var colorFn = func(keyvals ...any) term.FgBgColor {
+var colorFn = func(keyvals ...interface{}) term.FgBgColor {
 	for i := 0; i < len(keyvals)-1; i += 2 {
 		if keyvals[i] == "socket" {
-			switch keyvals[i+1] {
-			case "tcp":
+			if keyvals[i+1] == "tcp" {
 				return term.FgBgColor{Fg: term.DarkBlue}
-			case "unix":
+			} else if keyvals[i+1] == "unix" {
 				return term.FgBgColor{Fg: term.DarkCyan}
 			}
 		}
@@ -170,7 +169,7 @@ func setup() {
 }
 
 func echoViaHTTP(cl client.Caller, val string) (string, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": val,
 	}
 	result := new(ResultEcho)
@@ -181,7 +180,7 @@ func echoViaHTTP(cl client.Caller, val string) (string, error) {
 }
 
 func echoIntViaHTTP(cl client.Caller, val int) (int, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": val,
 	}
 	result := new(ResultEchoInt)
@@ -192,7 +191,7 @@ func echoIntViaHTTP(cl client.Caller, val int) (int, error) {
 }
 
 func echoBytesViaHTTP(cl client.Caller, bytes []byte) ([]byte, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": bytes,
 	}
 	result := new(ResultEchoBytes)
@@ -203,7 +202,7 @@ func echoBytesViaHTTP(cl client.Caller, bytes []byte) ([]byte, error) {
 }
 
 func echoDataBytesViaHTTP(cl client.Caller, bytes cmtbytes.HexBytes) (cmtbytes.HexBytes, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": bytes,
 	}
 	result := new(ResultEchoDataBytes)
@@ -214,7 +213,7 @@ func echoDataBytesViaHTTP(cl client.Caller, bytes cmtbytes.HexBytes) (cmtbytes.H
 }
 
 func echoWithDefaultViaHTTP(cl client.Caller, v *int) (int, error) {
-	params := map[string]any{}
+	params := map[string]interface{}{}
 	if v != nil {
 		params["arg"] = *v
 	}
@@ -257,7 +256,7 @@ func testWithHTTPClient(t *testing.T, cl client.HTTPClient) {
 }
 
 func echoViaWS(cl *client.WSClient, val string) (string, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": val,
 	}
 	err := cl.Call(context.Background(), "echo", params)
@@ -278,7 +277,7 @@ func echoViaWS(cl *client.WSClient, val string) (string, error) {
 }
 
 func echoBytesViaWS(cl *client.WSClient, bytes []byte) ([]byte, error) {
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": bytes,
 	}
 	err := cl.Call(context.Background(), "echo_bytes", params)
@@ -370,7 +369,7 @@ func TestWSNewWSRPCFunc(t *testing.T) {
 	})
 
 	val := testVal
-	params := map[string]any{
+	params := map[string]interface{}{
 		"arg": val,
 	}
 	err = cl.Call(context.Background(), "echo_ws", params)
@@ -400,7 +399,7 @@ func TestWSHandlesArrayParams(t *testing.T) {
 	})
 
 	val := testVal
-	params := []any{val}
+	params := []interface{}{val}
 	err = cl.CallWithArrayParams(context.Background(), "echo_ws", params)
 	require.Nil(t, err)
 
@@ -438,7 +437,7 @@ func TestJSONRPCCaching(t *testing.T) {
 	require.NoError(t, err)
 
 	// Not supplying the arg should result in not caching
-	params := make(map[string]any)
+	params := make(map[string]interface{})
 	req, err := types.MapToRequest(types.JSONRPCIntID(1000), "echo_default", params)
 	require.NoError(t, err)
 
@@ -458,7 +457,7 @@ func TestJSONRPCCaching(t *testing.T) {
 	assert.Equal(t, "public, max-age=86400", res2.Header.Get("Cache-control"))
 }
 
-func rawJSONRPCRequest(t *testing.T, cl *http.Client, url string, req any) (*http.Response, error) {
+func rawJSONRPCRequest(t *testing.T, cl *http.Client, url string, req interface{}) (*http.Response, error) {
 	reqBytes, err := json.Marshal(req)
 	require.NoError(t, err)
 

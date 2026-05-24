@@ -157,6 +157,7 @@ func (idx *BlockerIndexer) Search(ctx context.Context, q *query.Query) ([]int64,
 				// additional constraint on events)
 
 				continue
+
 			}
 			prefix, err := orderedcode.Append(nil, qr.Key)
 			if err != nil {
@@ -220,8 +221,6 @@ func (idx *BlockerIndexer) Search(ctx context.Context, q *query.Query) ([]int64,
 	// fetch matching heights
 	results = make([]int64, 0, len(filteredHeights))
 	resultMap := make(map[int64]struct{})
-
-FOR_LOOP:
 	for _, hBz := range filteredHeights {
 		h := int64FromBytes(hBz)
 
@@ -238,7 +237,7 @@ FOR_LOOP:
 
 		select {
 		case <-ctx.Done():
-			break FOR_LOOP
+			break
 
 		default:
 		}
@@ -332,14 +331,17 @@ LOOP:
 			}
 			if err != nil {
 				idx.log.Error("failed to parse bounds:", err)
-			} else if withinBounds {
-				idx.setTmpHeights(tmpHeights, it)
+			} else {
+				if withinBounds {
+					idx.setTmpHeights(tmpHeights, it)
+				}
 			}
 		}
 
 		select {
 		case <-ctx.Done():
-			break LOOP
+			break
+
 		default:
 		}
 	}
@@ -361,7 +363,6 @@ LOOP:
 
 	// Remove/reduce matches in filteredHashes that were not found in this
 	// match (tmpHashes).
-FOR_LOOP:
 	for k, v := range filteredHeights {
 		tmpHeight := tmpHeights[k]
 
@@ -372,7 +373,8 @@ FOR_LOOP:
 
 			select {
 			case <-ctx.Done():
-				break FOR_LOOP
+				break
+
 			default:
 			}
 		}
@@ -382,15 +384,12 @@ FOR_LOOP:
 }
 
 func (idx *BlockerIndexer) setTmpHeights(tmpHeights map[string][]byte, it dbm.Iterator) {
-	// If we return attributes that occur within the same events, then store the
-	// event sequence in the result map as well.
+	// If we return attributes that occur within the same events, then store the event sequence in the
+	// result map as well
 	eventSeq, _ := parseEventSeqFromEventKey(it.Key())
+	retVal := it.Value()
+	tmpHeights[string(retVal)+strconv.FormatInt(eventSeq, 10)] = it.Value()
 
-	// Copy the value because the iterator will be reused.
-	value := make([]byte, len(it.Value()))
-	copy(value, it.Value())
-
-	tmpHeights[string(value)+strconv.FormatInt(eventSeq, 10)] = value
 }
 
 // match returns all matching heights that meet a given query condition and start
@@ -415,8 +414,8 @@ func (idx *BlockerIndexer) match(
 
 	tmpHeights := make(map[string][]byte)
 
-	switch c.Op {
-	case syntax.TEq:
+	switch {
+	case c.Op == syntax.TEq:
 		it, err := dbm.IteratePrefix(idx.store, startKeyBz)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create prefix iterator: %w", err)
@@ -450,7 +449,7 @@ func (idx *BlockerIndexer) match(
 			return nil, err
 		}
 
-	case syntax.TExists:
+	case c.Op == syntax.TExists:
 		prefix, err := orderedcode.Append(nil, c.Tag)
 		if err != nil {
 			return nil, err
@@ -462,7 +461,6 @@ func (idx *BlockerIndexer) match(
 		}
 		defer it.Close()
 
-	LOOP_EXISTS:
 		for ; it.Valid(); it.Next() {
 
 			keyHeight, err := parseHeightFromEventKey(it.Key())
@@ -483,7 +481,7 @@ func (idx *BlockerIndexer) match(
 
 			select {
 			case <-ctx.Done():
-				break LOOP_EXISTS
+				break
 
 			default:
 			}
@@ -493,7 +491,7 @@ func (idx *BlockerIndexer) match(
 			return nil, err
 		}
 
-	case syntax.TContains:
+	case c.Op == syntax.TContains:
 		prefix, err := orderedcode.Append(nil, c.Tag)
 		if err != nil {
 			return nil, err
@@ -505,7 +503,6 @@ func (idx *BlockerIndexer) match(
 		}
 		defer it.Close()
 
-	LOOP_CONTAINS:
 		for ; it.Valid(); it.Next() {
 			eventValue, err := parseValueFromEventKey(it.Key())
 			if err != nil {
@@ -531,7 +528,7 @@ func (idx *BlockerIndexer) match(
 
 			select {
 			case <-ctx.Done():
-				break LOOP_CONTAINS
+				break
 
 			default:
 			}
@@ -557,7 +554,6 @@ func (idx *BlockerIndexer) match(
 
 	// Remove/reduce matches in filteredHeights that were not found in this
 	// match (tmpHeights).
-FOR_LOOP:
 	for k, v := range filteredHeights {
 		tmpHeight := tmpHeights[k]
 		if tmpHeight == nil || !bytes.Equal(tmpHeight, v) {
@@ -565,7 +561,7 @@ FOR_LOOP:
 
 			select {
 			case <-ctx.Done():
-				break FOR_LOOP
+				break
 
 			default:
 			}
@@ -579,7 +575,7 @@ func (idx *BlockerIndexer) indexEvents(batch dbm.Batch, events []abci.Event, hei
 	heightBz := int64ToBytes(height)
 
 	for _, event := range events {
-		idx.eventSeq += 1
+		idx.eventSeq = idx.eventSeq + 1
 		// only index events with a non-empty type
 		if len(event.Type) == 0 {
 			continue
@@ -591,7 +587,7 @@ func (idx *BlockerIndexer) indexEvents(batch dbm.Batch, events []abci.Event, hei
 			}
 
 			// index iff the event specified index:true and it's not a reserved event
-			compositeKey := event.Type + "." + attr.Key
+			compositeKey := fmt.Sprintf("%s.%s", event.Type, attr.Key)
 			if compositeKey == types.BlockHeightKey {
 				return fmt.Errorf("event type and attribute key \"%s\" is reserved; please use a different key", compositeKey)
 			}

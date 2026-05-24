@@ -10,11 +10,11 @@ import (
 
 // Unmarshal unmarshals JSON into the given value, using Amino-compatible JSON encoding (strings
 // for 64-bit numbers, and type wrappers for registered types).
-func Unmarshal(bz []byte, v any) error {
+func Unmarshal(bz []byte, v interface{}) error {
 	return decode(bz, v)
 }
 
-func decode(bz []byte, v any) error {
+func decode(bz []byte, v interface{}) error {
 	if len(bz) == 0 {
 		return errors.New("cannot decode empty bytes")
 	}
@@ -65,7 +65,7 @@ func decodeReflect(bz []byte, rv reflect.Value) error {
 		}
 	}
 
-	// If value implements json.Unmarshaler, call it.
+	// If value implements json.Umarshaler, call it.
 	if rv.Addr().Type().Implements(jsonUnmarshalerType) {
 		return rv.Addr().Interface().(json.Unmarshaler).UnmarshalJSON(bz)
 	}

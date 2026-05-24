@@ -26,15 +26,13 @@ var _ Logger = (*tmLogger)(nil)
 // that underlying logger could be swapped with something else.
 func NewTMLogger(w io.Writer) Logger {
 	// Color by level value
-	colorFn := func(keyvals ...any) term.FgBgColor {
+	colorFn := func(keyvals ...interface{}) term.FgBgColor {
 		if keyvals[0] != kitlevel.Key() {
 			panic(fmt.Sprintf("expected level key to be first, got %v", keyvals[0]))
 		}
 		switch keyvals[1].(kitlevel.Value).String() {
 		case "debug":
 			return term.FgBgColor{Fg: term.DarkGray}
-		case "warn":
-			return term.FgBgColor{Fg: term.Brown} // orange in most terminals
 		case "error":
 			return term.FgBgColor{Fg: term.Red}
 		default:
@@ -47,12 +45,12 @@ func NewTMLogger(w io.Writer) Logger {
 
 // NewTMLoggerWithColorFn allows you to provide your own color function. See
 // NewTMLogger for documentation.
-func NewTMLoggerWithColorFn(w io.Writer, colorFn func(keyvals ...any) term.FgBgColor) Logger {
+func NewTMLoggerWithColorFn(w io.Writer, colorFn func(keyvals ...interface{}) term.FgBgColor) Logger {
 	return &tmLogger{term.NewLogger(w, NewTMFmtLogger, colorFn)}
 }
 
 // Info logs a message at level Info.
-func (l *tmLogger) Info(msg string, keyvals ...any) {
+func (l *tmLogger) Info(msg string, keyvals ...interface{}) {
 	lWithLevel := kitlevel.Info(l.srcLogger)
 
 	if err := kitlog.With(lWithLevel, msgKey, msg).Log(keyvals...); err != nil {
@@ -62,20 +60,8 @@ func (l *tmLogger) Info(msg string, keyvals ...any) {
 }
 
 // Debug logs a message at level Debug.
-func (l *tmLogger) Debug(msg string, keyvals ...any) {
-	if LogDebug {
-		lWithLevel := kitlevel.Debug(l.srcLogger)
-
-		if err := kitlog.With(lWithLevel, msgKey, msg).Log(keyvals...); err != nil {
-			errLogger := kitlevel.Error(l.srcLogger)
-			kitlog.With(errLogger, msgKey, msg).Log("err", err) //nolint:errcheck // no need to check error again
-		}
-	}
-}
-
-// Warn logs a message at level Warn.
-func (l *tmLogger) Warn(msg string, keyvals ...any) {
-	lWithLevel := kitlevel.Warn(l.srcLogger)
+func (l *tmLogger) Debug(msg string, keyvals ...interface{}) {
+	lWithLevel := kitlevel.Debug(l.srcLogger)
 
 	if err := kitlog.With(lWithLevel, msgKey, msg).Log(keyvals...); err != nil {
 		errLogger := kitlevel.Error(l.srcLogger)
@@ -84,7 +70,7 @@ func (l *tmLogger) Warn(msg string, keyvals ...any) {
 }
 
 // Error logs a message at level Error.
-func (l *tmLogger) Error(msg string, keyvals ...any) {
+func (l *tmLogger) Error(msg string, keyvals ...interface{}) {
 	lWithLevel := kitlevel.Error(l.srcLogger)
 
 	lWithMsg := kitlog.With(lWithLevel, msgKey, msg)
@@ -94,7 +80,7 @@ func (l *tmLogger) Error(msg string, keyvals ...any) {
 }
 
 // With returns a new contextual logger with keyvals prepended to those passed
-// to calls to Info, Debug, Warn or Error.
-func (l *tmLogger) With(keyvals ...any) Logger {
+// to calls to Info, Debug or Error.
+func (l *tmLogger) With(keyvals ...interface{}) Logger {
 	return &tmLogger{kitlog.With(l.srcLogger, keyvals...)}
 }

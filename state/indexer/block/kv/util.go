@@ -186,7 +186,7 @@ func dedupHeight(conditions []syntax.Condition) (dedupConditions []syntax.Condit
 		heightInfo.onlyHeightRange = false
 		dedupConditions = append(dedupConditions, heightCondition...)
 	} else {
-		// If we found a range make sure we set the height idx to -1 as the height equality
+		// If we found a range make sure we set the hegiht idx to -1 as the height equality
 		// will be removed
 		heightInfo.heightEqIdx = -1
 		heightInfo.height = 0
@@ -202,9 +202,10 @@ func checkHeightConditions(heightInfo HeightInfo, keyHeight int64) (bool, error)
 		if err != nil || !withinBounds {
 			return false, err
 		}
-	} else if heightInfo.height != 0 && keyHeight != heightInfo.height {
-		return false, nil
+	} else {
+		if heightInfo.height != 0 && keyHeight != heightInfo.height {
+			return false, nil
+		}
 	}
-
 	return true, nil
 }

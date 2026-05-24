@@ -22,7 +22,6 @@ import (
 	"github.com/cometbft/cometbft/libs/log"
 	cmtpubsub "github.com/cometbft/cometbft/libs/pubsub"
 	"github.com/cometbft/cometbft/libs/service"
-	"github.com/cometbft/cometbft/lp2p"
 	mempl "github.com/cometbft/cometbft/mempool"
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/p2p/pex"
@@ -54,8 +53,9 @@ type Node struct {
 	privValidator types.PrivValidator // local node's validator key
 
 	// network
-	transport   p2p.Transport
-	sw          p2p.Switcher // p2p connections
+	transport   *p2p.MultiplexTransport
+	sw          *p2p.Switch  // p2p connections
+	addrBook    pex.AddrBook // known peers
 	nodeInfo    p2p.NodeInfo
 	nodeKey     *p2p.NodeKey // our node privkey
 	isListening bool
@@ -65,7 +65,7 @@ type Node struct {
 	stateStore        sm.Store
 	blockStore        *store.BlockStore // store the blockchain to disk
 	bcReactor         p2p.Reactor       // for block-syncing
-	mempoolReactor    waitSyncReactor   // for gossipping transactions
+	mempoolReactor    p2p.Reactor       // for gossipping transactions
 	mempool           mempl.Mempool
 	stateSync         bool                    // whether the node should state sync on startup
 	stateSyncReactor  *statesync.Reactor      // for hosting and restoring state sync snapshots
@@ -73,6 +73,7 @@ type Node struct {
 	stateSyncGenesis  sm.State                // provides the genesis state for state sync
 	consensusState    *cs.State               // latest consensus state
 	consensusReactor  *cs.Reactor             // for participating in the consensus
+	pexReactor        *pex.Reactor            // for exchanging peer addresses
 	evidencePool      *evidence.Pool          // tracking evidence
 	proxyApp          proxy.AppConns          // connection to the application
 	rpcListeners      []net.Listener          // rpc servers
@@ -81,12 +82,6 @@ type Node struct {
 	indexerService    *txindex.IndexerService
 	prometheusSrv     *http.Server
 	pprofSrv          *http.Server
-}
-
-type waitSyncReactor interface {
-	p2p.Reactor
-	// required by RPC service
-	WaitSync() bool
 }
 
 // Option sets a parameter for the node.
@@ -107,39 +102,27 @@ type Option func(*Node)
 func CustomReactors(reactors map[string]p2p.Reactor) Option {
 	return func(n *Node) {
 		for name, reactor := range reactors {
-			if existingReactor, ok := n.sw.Reactor(name); ok {
-				n.sw.Log().Info("Replacing existing reactor with a custom one",
+			if existingReactor := n.sw.Reactor(name); existingReactor != nil {
+				n.sw.Logger.Info("Replacing existing reactor with a custom one",
 					"name", name, "existing", existingReactor, "custom", reactor)
 				n.sw.RemoveReactor(name, existingReactor)
 			}
 			n.sw.AddReactor(name, reactor)
-
 			// register the new channels to the nodeInfo
 			// NOTE: This is a bit messy now with the type casting but is
 			// cleaned up in the following version when NodeInfo is changed from
 			// and interface to a concrete type
-			ni, ok := n.nodeInfo.(p2p.DefaultNodeInfo)
-			if !ok {
-				n.Logger.Error("Node info is not of type DefaultNodeInfo. Custom reactor channels can not be added.")
-				continue
-			}
-
-			mp, ok := n.transport.(*p2p.MultiplexTransport)
-			if !ok {
-				n.Logger.Error("Transport is not of type MultiplexTransport. Custom reactor channels can not be added.")
-				continue
-			}
-
-			for _, chDesc := range reactor.GetChannels() {
-				if ni.HasChannel(chDesc.ID) {
-					continue
+			if ni, ok := n.nodeInfo.(p2p.DefaultNodeInfo); ok {
+				for _, chDesc := range reactor.GetChannels() {
+					if !ni.HasChannel(chDesc.ID) {
+						ni.Channels = append(ni.Channels, chDesc.ID)
+						n.transport.AddChannel(chDesc.ID)
+					}
 				}
-
-				ni.Channels = append(ni.Channels, chDesc.ID)
-				mp.AddChannel(chDesc.ID)
+				n.nodeInfo = ni
+			} else {
+				n.Logger.Error("Node info is not of type DefaultNodeInfo. Custom reactor channels can not be added.")
 			}
-
-			n.nodeInfo = ni
 		}
 	}
 }
@@ -158,16 +141,7 @@ func StateProvider(stateProvider statesync.StateProvider) Option {
 // store are empty at the time the function is called.
 //
 // If the block store is not empty, the function returns an error.
-func BootstrapState(ctx context.Context, config *cfg.Config, dbProvider cfg.DBProvider, height uint64, appHash []byte) error {
-	return BootstrapStateWithGenProvider(ctx, config, dbProvider, DefaultGenesisDocProviderFunc(config), height, appHash)
-}
-
-// BootstrapStateWithGenProvider synchronizes the stores with the application after state sync
-// has been performed offline. It is expected that the block store and state
-// store are empty at the time the function is called.
-//
-// If the block store is not empty, the function returns an error.
-func BootstrapStateWithGenProvider(ctx context.Context, config *cfg.Config, dbProvider cfg.DBProvider, genProvider GenesisDocProvider, height uint64, appHash []byte) (err error) {
+func BootstrapState(ctx context.Context, config *cfg.Config, dbProvider cfg.DBProvider, height uint64, appHash []byte) (err error) {
 	logger := log.NewTMLogger(log.NewSyncWriter(os.Stdout))
 	if ctx == nil {
 		ctx = context.Background()
@@ -219,7 +193,7 @@ func BootstrapStateWithGenProvider(ctx context.Context, config *cfg.Config, dbPr
 		return fmt.Errorf("state not empty, trying to initialize non empty state")
 	}
 
-	genState, _, err := LoadStateFromDBOrGenesisDocProvider(stateDB, genProvider)
+	genState, _, err := LoadStateFromDBOrGenesisDocProvider(stateDB, DefaultGenesisDocProviderFunc(config))
 	if err != nil {
 		return err
 	}
@@ -242,15 +216,16 @@ func BootstrapStateWithGenProvider(ctx context.Context, config *cfg.Config, dbPr
 	}
 	if appHash == nil {
 		logger.Info("warning: cannot verify appHash. Verification will happen when node boots up!")
-	} else if !bytes.Equal(appHash, state.AppHash) {
-		if err := blockStore.Close(); err != nil {
-			logger.Error("failed to close blockstore: %w", err)
+	} else {
+		if !bytes.Equal(appHash, state.AppHash) {
+			if err := blockStore.Close(); err != nil {
+				logger.Error("failed to close blockstore: %w", err)
+			}
+			if err := stateStore.Close(); err != nil {
+				logger.Error("failed to close statestore: %w", err)
+			}
+			return fmt.Errorf("the app hash returned by the light client does not match the provided appHash, expected %X, got %X", state.AppHash, appHash)
 		}
-		if err := stateStore.Close(); err != nil {
-			logger.Error("failed to close statestore: %w", err)
-		}
-		return fmt.Errorf("the app hash returned by the light client does not match the provided appHash, expected %X, got %X", state.AppHash, appHash)
-
 	}
 
 	commit, err := stateProvider.Commit(ctx, height)
@@ -282,8 +257,7 @@ func BootstrapStateWithGenProvider(ctx context.Context, config *cfg.Config, dbPr
 //------------------------------------------------------------------------------
 
 // NewNode returns a new, ready to go, CometBFT Node.
-func NewNode(
-	config *cfg.Config,
+func NewNode(config *cfg.Config,
 	privValidator types.PrivValidator,
 	nodeKey *p2p.NodeKey,
 	clientCreator proxy.ClientCreator,
@@ -299,8 +273,7 @@ func NewNode(
 }
 
 // NewNodeWithContext is cancellable version of NewNode.
-func NewNodeWithContext(
-	ctx context.Context,
+func NewNodeWithContext(ctx context.Context,
 	config *cfg.Config,
 	privValidator types.PrivValidator,
 	nodeKey *p2p.NodeKey,
@@ -362,10 +335,9 @@ func NewNodeWithContext(
 	if err != nil {
 		return nil, fmt.Errorf("can't get pubkey: %w", err)
 	}
-	localAddr := pubKey.Address()
 
 	// Determine whether we should attempt state sync.
-	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, localAddr)
+	stateSync := config.StateSync.Enable && !onlyValidatorIsUs(state, pubKey)
 	if stateSync && state.LastBlockHeight > 0 {
 		logger.Info("Found local state with non-zero height, skipping state sync")
 		stateSync = false
@@ -388,29 +360,13 @@ func NewNodeWithContext(
 		}
 	}
 
+	// Determine whether we should do block sync. This must happen after the handshake, since the
+	// app may modify the validator set, specifying ourself as the only validator.
+	blockSync := !onlyValidatorIsUs(state, pubKey)
+
 	logNodeStartupInfo(state, pubKey, logger, consensusLogger)
 
-	// these bools might be a bit confusing, but here's the breakdown:
-	var (
-		// comet's spec initializes the node in BLOCKSYNC mode by default
-		// if not a single validator (eg local-only node) and not doing state sync first
-		enableBlockSync = !onlyValidatorIsUs(state, localAddr) && !stateSync
-
-		// consensus reactor should NOT be active (should be blocked waiting) unless state sync is finished,
-		// or blocksync is enabled. But in adaptive sync mode, we instantly UNBLOCK it!
-		consensusWaitForSync = stateSync || (enableBlockSync && !config.BlockSync.AdaptiveSync)
-
-		// mempool follows the same rules as the consensus reactor.
-		// RPC can accept and gossip mempool txs even if chain is not yet synced.
-		mempoolWaitForSync = stateSync || (enableBlockSync && !config.BlockSync.AdaptiveSync)
-	)
-
-	if config.BlockSync.AdaptiveSync {
-		logger.Info("Adaptive sync (blocksync + consensus) is enabled!")
-	}
-
-	// create mempool with its reactor
-	mempool, mempoolReactor := createMempoolAndMempoolReactor(config, proxyApp, state, mempoolWaitForSync, memplMetrics, logger)
+	mempool, mempoolReactor := createMempoolAndMempoolReactor(config, proxyApp, state, memplMetrics, logger)
 
 	evidenceReactor, evidencePool, err := createEvidenceReactor(config, dbProvider, stateStore, blockStore, logger)
 	if err != nil {
@@ -426,7 +382,6 @@ func NewNodeWithContext(
 		evidencePool,
 		blockStore,
 		sm.BlockExecutorWithMetrics(smMetrics),
-		sm.BlockExecutorWithBlockTimeTolerance(config.Consensus.BlockTimeTolerance),
 	)
 
 	offlineStateSyncHeight := int64(0)
@@ -436,25 +391,15 @@ func NewNodeWithContext(
 			panic(fmt.Sprintf("failed to retrieve statesynced height from store %s; expected state store height to be %v", err, state.LastBlockHeight))
 		}
 	}
-
-	bcReactor, err := createBlocksyncReactor(
-		enableBlockSync,
-		config,
-		state,
-		blockExec,
-		blockStore,
-		localAddr,
-		offlineStateSyncHeight,
-		logger,
-		bsMetrics,
-	)
+	// Don't start block sync if we're doing a state sync first.
+	bcReactor, err := createBlocksyncReactor(config, state, blockExec, blockStore, blockSync && !stateSync, logger, bsMetrics, offlineStateSyncHeight)
 	if err != nil {
 		return nil, fmt.Errorf("could not create blocksync reactor: %w", err)
 	}
 
 	consensusReactor, consensusState := createConsensusReactor(
 		config, state, blockExec, blockStore, mempool, evidencePool,
-		privValidator, csMetrics, consensusWaitForSync, eventBus, consensusLogger, offlineStateSyncHeight,
+		privValidator, csMetrics, stateSync || blockSync, eventBus, consensusLogger, offlineStateSyncHeight,
 	)
 
 	err = stateStore.SetOfflineStateSyncHeight(0)
@@ -473,106 +418,53 @@ func NewNodeWithContext(
 	)
 	stateSyncReactor.SetLogger(logger.With("module", "statesync"))
 
-	// true by default. Otherwise, uses libp2p
-	useCometNetworking := !config.P2P.LibP2PEnabled()
-
-	if config.P2P.PexReactor && !useCometNetworking {
-		config.P2P.PexReactor = false
-		logger.Info("PEX reactor is disabled when using go-libp2p transport")
-	}
-
 	nodeInfo, err := makeNodeInfo(config, nodeKey, txIndexer, genDoc, state)
 	if err != nil {
 		return nil, err
 	}
 
-	var (
-		transport p2p.Transport
-		sw        p2p.Switcher
-		p2pLogger = logger.With("module", "p2p")
+	transport, peerFilters := createTransport(config, nodeInfo, nodeKey, proxyApp)
+
+	p2pLogger := logger.With("module", "p2p")
+	sw := createSwitch(
+		config, transport, p2pMetrics, peerFilters, mempoolReactor, bcReactor,
+		stateSyncReactor, consensusReactor, evidenceReactor, nodeInfo, nodeKey, p2pLogger,
 	)
 
-	// Comet P2P (default)
-	if useCometNetworking {
-		cometTransport, switcher := createCometTransportWithSwitch(
-			config,
-			nodeInfo,
-			nodeKey,
-			proxyApp,
-			mempoolReactor,
-			bcReactor,
-			stateSyncReactor,
-			consensusReactor,
-			evidenceReactor,
-			p2pMetrics,
-			p2pLogger,
-		)
-
-		err = switcher.AddPersistentPeers(splitAndTrimEmpty(config.P2P.PersistentPeers, ",", " "))
-		if err != nil {
-			return nil, fmt.Errorf("could not add peers from persistent_peers field: %w", err)
-		}
-
-		err = switcher.AddUnconditionalPeerIDs(splitAndTrimEmpty(config.P2P.UnconditionalPeerIDs, ",", " "))
-		if err != nil {
-			return nil, fmt.Errorf("could not add peer ids from unconditional_peer_ids field: %w", err)
-		}
-
-		addrBook, err := createAddrBookAndSetOnSwitch(config, switcher, p2pLogger, nodeKey)
-		if err != nil {
-			return nil, fmt.Errorf("could not create addrbook: %w", err)
-		}
-
-		// Optionally, start the pex reactor
-		//
-		// TODO:
-		//
-		// We need to set Seeds and PersistentPeers on the switch,
-		// since it needs to be able to use these (and their DNS names)
-		// even if the PEX is off. We can include the DNS name in the NetAddress,
-		// but it would still be nice to have a clear list of the current "PersistentPeers"
-		// somewhere that we can return with net_info.
-		//
-		// If PEX is on, it should handle dialing the seeds. Otherwise the switch does it.
-		// Note we currently use the addrBook regardless at least for AddOurAddress
-		if config.P2P.PexReactor {
-			_ = createPEXReactorAndAddToSwitch(addrBook, config, switcher, logger)
-		}
-
-		// Add private IDs to addrbook to block those peers being added
-		addrBook.AddPrivateIDs(splitAndTrimEmpty(config.P2P.PrivatePeerIDs, ",", " "))
-
-		transport = cometTransport
-		sw = switcher
-	} else {
-		reactors := []lp2p.SwitchReactor{
-			{Name: "MEMPOOL", Reactor: mempoolReactor},
-			{Name: "BLOCKSYNC", Reactor: bcReactor},
-			{Name: "CONSENSUS", Reactor: consensusReactor},
-			{Name: "EVIDENCE", Reactor: evidenceReactor},
-			{Name: "STATESYNC", Reactor: stateSyncReactor},
-		}
-
-		// drop mempool if nop
-		if config.Mempool.Type == cfg.MempoolTypeNop {
-			reactors = reactors[1:]
-		}
-
-		host, err := lp2p.NewHost(config.P2P, nodeKey.PrivKey, p2pLogger)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create libp2p host: %w", err)
-		}
-
-		sw, err = lp2p.NewSwitch(nodeInfo, host, reactors, p2pMetrics, p2pLogger)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create libp2p switch: %w", err)
-		}
-
-		p2pLogger.Info("Using libp2p transport", "host_id", host.ID().String())
-		if state.LastBlockHeight != 0 {
-			p2pLogger.Warn("EXPERIMENTAL: go-libp2p transport is enabled. Only enable this setting if it can be activated simultaneously for all validators on the network and peer IDs have been predetermined and exchanged.")
-		}
+	err = sw.AddPersistentPeers(splitAndTrimEmpty(config.P2P.PersistentPeers, ",", " "))
+	if err != nil {
+		return nil, fmt.Errorf("could not add peers from persistent_peers field: %w", err)
 	}
+
+	err = sw.AddUnconditionalPeerIDs(splitAndTrimEmpty(config.P2P.UnconditionalPeerIDs, ",", " "))
+	if err != nil {
+		return nil, fmt.Errorf("could not add peer ids from unconditional_peer_ids field: %w", err)
+	}
+
+	addrBook, err := createAddrBookAndSetOnSwitch(config, sw, p2pLogger, nodeKey)
+	if err != nil {
+		return nil, fmt.Errorf("could not create addrbook: %w", err)
+	}
+
+	// Optionally, start the pex reactor
+	//
+	// TODO:
+	//
+	// We need to set Seeds and PersistentPeers on the switch,
+	// since it needs to be able to use these (and their DNS names)
+	// even if the PEX is off. We can include the DNS name in the NetAddress,
+	// but it would still be nice to have a clear list of the current "PersistentPeers"
+	// somewhere that we can return with net_info.
+	//
+	// If PEX is on, it should handle dialing the seeds. Otherwise the switch does it.
+	// Note we currently use the addrBook regardless at least for AddOurAddress
+	var pexReactor *pex.Reactor
+	if config.P2P.PexReactor {
+		pexReactor = createPEXReactorAndAddToSwitch(addrBook, config, sw, logger)
+	}
+
+	// Add private IDs to addrbook to block those peers being added
+	addrBook.AddPrivateIDs(splitAndTrimEmpty(config.P2P.PrivatePeerIDs, ",", " "))
 
 	node := &Node{
 		config:        config,
@@ -581,9 +473,9 @@ func NewNodeWithContext(
 
 		transport: transport,
 		sw:        sw,
-
-		nodeInfo: nodeInfo,
-		nodeKey:  nodeKey,
+		addrBook:  addrBook,
+		nodeInfo:  nodeInfo,
+		nodeKey:   nodeKey,
 
 		stateStore:       stateStore,
 		blockStore:       blockStore,
@@ -595,6 +487,7 @@ func NewNodeWithContext(
 		stateSyncReactor: stateSyncReactor,
 		stateSync:        stateSync,
 		stateSyncGenesis: state, // Shouldn't be necessary, but need a way to pass the genesis state
+		pexReactor:       pexReactor,
 		evidencePool:     evidencePool,
 		proxyApp:         proxyApp,
 		txIndexer:        txIndexer,
@@ -602,7 +495,6 @@ func NewNodeWithContext(
 		blockIndexer:     blockIndexer,
 		eventBus:         eventBus,
 	}
-
 	node.BaseService = *service.NewBaseService(logger, "Node", node)
 
 	for _, option := range options {
@@ -646,20 +538,17 @@ func (n *Node) OnStart() error {
 	if err != nil {
 		return err
 	}
-
-	if mp, ok := n.transport.(*p2p.MultiplexTransport); ok {
-		if err := mp.Listen(*addr); err != nil {
-			return err
-		}
+	if err := n.transport.Listen(*addr); err != nil {
+		return err
 	}
+
+	n.isListening = true
 
 	// Start the switch (the P2P server).
 	err = n.sw.Start()
 	if err != nil {
 		return err
 	}
-
-	n.isListening = true
 
 	// Always connect to persistent peers
 	err = n.sw.DialPeersAsync(splitAndTrimEmpty(n.config.P2P.PersistentPeers, ",", " "))
@@ -669,7 +558,13 @@ func (n *Node) OnStart() error {
 
 	// Run state sync
 	if n.stateSync {
-		if err := n.performStateSync(); err != nil {
+		bcR, ok := n.bcReactor.(blockSyncReactor)
+		if !ok {
+			return fmt.Errorf("this blocksync reactor does not support switching from state sync")
+		}
+		err := startStateSync(n.stateSyncReactor, bcR, n.stateSyncProvider,
+			n.config.StateSync, n.stateStore, n.blockStore, n.stateSyncGenesis)
+		if err != nil {
 			return fmt.Errorf("failed to start state sync: %w", err)
 		}
 	}
@@ -687,20 +582,17 @@ func (n *Node) OnStop() {
 	if err := n.eventBus.Stop(); err != nil {
 		n.Logger.Error("Error closing eventBus", "err", err)
 	}
-	if n.indexerService != nil {
-		if err := n.indexerService.Stop(); err != nil {
-			n.Logger.Error("Error closing indexerService", "err", err)
-		}
+	if err := n.indexerService.Stop(); err != nil {
+		n.Logger.Error("Error closing indexerService", "err", err)
 	}
+
 	// now stop the reactors
 	if err := n.sw.Stop(); err != nil {
 		n.Logger.Error("Error closing switch", "err", err)
 	}
 
-	if mp, ok := n.transport.(*p2p.MultiplexTransport); ok {
-		if err := mp.Close(); err != nil {
-			n.Logger.Error("Error closing transport", "err", err)
-		}
+	if err := n.transport.Close(); err != nil {
+		n.Logger.Error("Error closing transport", "err", err)
 	}
 
 	n.isListening = false
@@ -772,10 +664,8 @@ func (n *Node) ConfigureRPC() (*rpccore.Environment, error) {
 		TxIndexer:        n.txIndexer,
 		BlockIndexer:     n.blockIndexer,
 		ConsensusReactor: n.consensusReactor,
-		MempoolReactor:   n.mempoolReactor,
 		EventBus:         n.eventBus,
 		Mempool:          n.mempool,
-		IsAdaptiveSync:   n.config.BlockSync.AdaptiveSync,
 
 		Logger: n.Logger.With("module", "rpc"),
 
@@ -801,7 +691,6 @@ func (n *Node) startRPC() ([]net.Listener, error) {
 	}
 
 	config := rpcserver.DefaultConfig()
-	config.MaxRequestBatchSize = n.config.RPC.MaxRequestBatchSize
 	config.MaxBodyBytes = n.config.RPC.MaxBodyBytes
 	config.MaxHeaderBytes = n.config.RPC.MaxHeaderBytes
 	config.MaxOpenConnections = n.config.RPC.MaxOpenConnections
@@ -814,19 +703,6 @@ func (n *Node) startRPC() ([]net.Listener, error) {
 
 	// we may expose the rpc over both a unix and tcp socket
 	listeners := make([]net.Listener, len(listenAddrs))
-	var ok bool
-	defer func() {
-		if ok {
-			return
-		}
-		for _, l := range listeners {
-			if l != nil {
-				if err := l.Close(); err != nil {
-					n.Logger.Error("error closing rpc listener during startRPC cleanup", "err", err)
-				}
-			}
-		}
-	}()
 	for i, listenAddr := range listenAddrs {
 		mux := http.NewServeMux()
 		rpcLogger := n.Logger.With("module", "rpc-server")
@@ -918,7 +794,6 @@ func (n *Node) startRPC() ([]net.Listener, error) {
 
 	}
 
-	ok = true
 	return listeners, nil
 }
 
@@ -961,7 +836,7 @@ func (n *Node) startPprofServer() *http.Server {
 }
 
 // Switch returns the Node's Switch.
-func (n *Node) Switch() p2p.Switcher {
+func (n *Node) Switch() *p2p.Switch {
 	return n.sw
 }
 
@@ -983,6 +858,11 @@ func (n *Node) MempoolReactor() p2p.Reactor {
 // Mempool returns the Node's mempool.
 func (n *Node) Mempool() mempl.Mempool {
 	return n.mempool
+}
+
+// PEXReactor returns the Node's PEXReactor. It returns nil if PEX is disabled.
+func (n *Node) PEXReactor() *pex.Reactor {
+	return n.pexReactor
 }
 
 // EvidencePool returns the Node's EvidencePool.

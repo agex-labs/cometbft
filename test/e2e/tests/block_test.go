@@ -29,20 +29,20 @@ func TestBlock_Header(t *testing.T) {
 		}
 
 		for _, block := range blocks {
-			if block.Height < first {
+			if block.Header.Height < first {
 				continue
 			}
-			if block.Height > last {
+			if block.Header.Height > last {
 				break
 			}
-			resp, err := client.Block(ctx, &block.Height)
+			resp, err := client.Block(ctx, &block.Header.Height)
 			require.NoError(t, err)
 
 			require.Equal(t, block, resp.Block,
-				"block mismatch for height %d", block.Height)
+				"block mismatch for height %d", block.Header.Height)
 
 			require.NoError(t, resp.Block.ValidateBasic(),
-				"block at height %d is invalid", block.Height)
+				"block at height %d is invalid", block.Header.Height)
 		}
 	})
 }

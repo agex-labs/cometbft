@@ -10,20 +10,16 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
-
-	"github.com/cometbft/cometbft/crypto/bls12381"
-	"github.com/cometbft/cometbft/crypto/ed25519"
-	"github.com/cometbft/cometbft/crypto/secp256k1"
 	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
 	"github.com/cometbft/cometbft/version"
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 var (
 	// testnetCombinations defines global testnet options, where we generate a
 	// separate testnet for each combination (Cartesian product) of options.
-	testnetCombinations = map[string][]any{
+	testnetCombinations = map[string][]interface{}{
 		"topology":      {"single", "quad", "large"},
 		"initialHeight": {0, 1000},
 		"initialState": {
@@ -37,22 +33,21 @@ var (
 	}
 
 	// The following specify randomly chosen values for testnet nodes.
-	nodeDatabases = uniformChoice{"goleveldb", "cleveldb", "rocksdb", "badgerdb"}
+	nodeDatabases = uniformChoice{"goleveldb", "cleveldb", "rocksdb", "boltdb", "badgerdb"}
 	ipv6          = uniformChoice{false, true}
 	// FIXME: grpc disabled due to https://github.com/tendermint/tendermint/issues/5439
-	nodeABCIProtocols         = uniformChoice{"unix", "tcp", "builtin", "builtin_connsync"} // "grpc"
-	nodePrivvalProtocols      = uniformChoice{"file", "unix", "tcp"}
-	nodeBlockSyncs            = uniformChoice{"v0"} // "v2"
-	nodeBlockSyncAdaptiveSync = uniformChoice{false, true}
-	nodeStateSyncs            = uniformChoice{false, true}
-	nodePersistIntervals      = uniformChoice{0, 1, 5}
-	nodeSnapshotIntervals     = uniformChoice{0, 3}
-	nodeRetainBlocks          = uniformChoice{
+	nodeABCIProtocols     = uniformChoice{"unix", "tcp", "builtin", "builtin_connsync"} // "grpc"
+	nodePrivvalProtocols  = uniformChoice{"file", "unix", "tcp"}
+	nodeBlockSyncs        = uniformChoice{"v0"} // "v2"
+	nodeStateSyncs        = uniformChoice{false, true}
+	nodePersistIntervals  = uniformChoice{0, 1, 5}
+	nodeSnapshotIntervals = uniformChoice{0, 3}
+	nodeRetainBlocks      = uniformChoice{
 		0,
 		2 * int(e2e.EvidenceAgeHeight),
 		4 * int(e2e.EvidenceAgeHeight),
 	}
-	evidence          = uniformChoice{0, 1, 10, 20, 200}
+	evidence          = uniformChoice{0, 1, 10}
 	abciDelays        = uniformChoice{"none", "small", "large"}
 	nodePerturbations = probSetChoice{
 		"disconnect": 0.1,
@@ -67,8 +62,6 @@ var (
 	voteExtensionUpdateHeight = uniformChoice{int64(-1), int64(0), int64(1)} // -1: genesis, 0: InitChain, 1: (use offset)
 	voteExtensionEnabled      = weightedChoice{true: 3, false: 1}
 	voteExtensionHeightOffset = uniformChoice{int64(0), int64(10), int64(100)}
-	voteExtensionSize         = uniformChoice{uint(128), uint(512), uint(2048), uint(8192)} //TODO: define the right values depending on experiment results.
-	keyType                   = uniformChoice{ed25519.KeyType, secp256k1.KeyType, bls12381.KeyType}
 )
 
 type generateConfig struct {
@@ -115,8 +108,7 @@ func Generate(cfg *generateConfig) ([]e2e.Manifest, error) {
 			fmt.Printf("- %s: %d\n", ver, wt)
 		}
 	}
-
-	manifests := make([]e2e.Manifest, 0, len(testnetCombinations))
+	manifests := []e2e.Manifest{}
 	for _, opt := range combinations(testnetCombinations) {
 		manifest, err := generateTestnet(cfg.randSource, opt, upgradeVersion, cfg.prometheus)
 		if err != nil {
@@ -128,7 +120,7 @@ func Generate(cfg *generateConfig) ([]e2e.Manifest, error) {
 }
 
 // generateTestnet generates a single testnet with the given options.
-func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, prometheus bool) (e2e.Manifest, error) {
+func generateTestnet(r *rand.Rand, opt map[string]interface{}, upgradeVersion string, prometheus bool) (e2e.Manifest, error) {
 	manifest := e2e.Manifest{
 		IPv6:             ipv6.Choose(r).(bool),
 		ABCIProtocol:     nodeABCIProtocols.Choose(r).(string),
@@ -136,7 +128,6 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 		InitialState:     opt["initialState"].(map[string]string),
 		Validators:       &map[string]int64{},
 		ValidatorUpdates: map[string]map[string]int64{},
-		KeyType:          keyType.Choose(r).(string),
 		Evidence:         evidence.Choose(r).(int),
 		Nodes:            map[string]*e2e.ManifestNode{},
 		UpgradeVersion:   upgradeVersion,
@@ -165,8 +156,6 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 		baseHeight := max(manifest.VoteExtensionsUpdateHeight+1, manifest.InitialHeight)
 		manifest.VoteExtensionsEnableHeight = baseHeight + voteExtensionHeightOffset.Choose(r).(int64)
 	}
-
-	manifest.VoteExtensionSize = voteExtensionSize.Choose(r).(uint)
 
 	var numSeeds, numValidators, numFulls, numLightClients int
 	switch opt["topology"].(string) {
@@ -298,18 +287,17 @@ func generateNode(
 	r *rand.Rand, mode e2e.Mode, startAt int64, forceArchive bool,
 ) *e2e.ManifestNode {
 	node := e2e.ManifestNode{
-		Version:               nodeVersions.Choose(r).(string),
-		Mode:                  string(mode),
-		StartAt:               startAt,
-		Database:              nodeDatabases.Choose(r).(string),
-		PrivvalProtocol:       nodePrivvalProtocols.Choose(r).(string),
-		BlockSyncVersion:      nodeBlockSyncs.Choose(r).(string),
-		BlockSyncAdaptiveSync: nodeBlockSyncAdaptiveSync.Choose(r).(bool),
-		StateSync:             nodeStateSyncs.Choose(r).(bool) && startAt > 0,
-		PersistInterval:       ptrUint64(uint64(nodePersistIntervals.Choose(r).(int))),
-		SnapshotInterval:      uint64(nodeSnapshotIntervals.Choose(r).(int)),
-		RetainBlocks:          uint64(nodeRetainBlocks.Choose(r).(int)),
-		Perturb:               nodePerturbations.Choose(r),
+		Version:          nodeVersions.Choose(r).(string),
+		Mode:             string(mode),
+		StartAt:          startAt,
+		Database:         nodeDatabases.Choose(r).(string),
+		PrivvalProtocol:  nodePrivvalProtocols.Choose(r).(string),
+		BlockSyncVersion: nodeBlockSyncs.Choose(r).(string),
+		StateSync:        nodeStateSyncs.Choose(r).(bool) && startAt > 0,
+		PersistInterval:  ptrUint64(uint64(nodePersistIntervals.Choose(r).(int))),
+		SnapshotInterval: uint64(nodeSnapshotIntervals.Choose(r).(int)),
+		RetainBlocks:     uint64(nodeRetainBlocks.Choose(r).(int)),
+		Perturb:          nodePerturbations.Choose(r),
 	}
 
 	// If this node is forced to be an archive node, retain all blocks and
@@ -367,47 +355,31 @@ func ptrUint64(i uint64) *uint64 {
 // Also returns the last version in the list, which will be used for updates.
 func parseWeightedVersions(s string) (weightedChoice, string, error) {
 	wc := make(weightedChoice)
-	var lastVersion string
-
-	entries := strings.Split(strings.TrimSpace(s), ",")
-
-	for _, entry := range entries {
-		parts := strings.Split(strings.TrimSpace(entry), ":")
-
+	lv := ""
+	wvs := strings.Split(strings.TrimSpace(s), ",")
+	for _, wv := range wvs {
+		parts := strings.Split(strings.TrimSpace(wv), ":")
 		var ver string
-		switch len(parts) {
-		case 2:
-			// tag:weight → assume default image
-			ver = strings.TrimSpace(
-				strings.Join([]string{"cometbft/e2e-node", parts[0]}, ":"),
-			)
-		case 3:
-			// image:tag:weight
-			ver = strings.TrimSpace(
-				strings.Join([]string{parts[0], parts[1]}, ":"),
-			)
-		default:
-			return nil, "", fmt.Errorf(
-				"unexpected weight:version combination: %s",
-				entry,
-			)
+		if len(parts) == 2 {
+			ver = strings.TrimSpace(strings.Join([]string{"cometbft/e2e-node", parts[0]}, ":"))
+		} else if len(parts) == 3 {
+			ver = strings.TrimSpace(strings.Join([]string{parts[0], parts[1]}, ":"))
+		} else {
+			return nil, "", fmt.Errorf("unexpected weight:version combination: %s", wv)
 		}
 
-		weightStr := strings.TrimSpace(parts[len(parts)-1])
-		weight, err := strconv.Atoi(weightStr)
+		wt, err := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
 		if err != nil {
-			return nil, "", fmt.Errorf("unexpected weight %q: %w", weightStr, err)
+			return nil, "", fmt.Errorf("unexpected weight \"%s\": %w", parts[1], err)
 		}
 
-		if weight < 1 {
+		if wt < 1 {
 			return nil, "", errors.New("version weights must be >= 1")
 		}
-
-		wc[ver] = uint(weight)
-		lastVersion = ver
+		wc[ver] = uint(wt)
+		lv = ver
 	}
-
-	return wc, lastVersion, nil
+	return wc, lv, nil
 }
 
 // Extracts the latest release version from the given Git repository. Uses the

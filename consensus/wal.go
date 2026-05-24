@@ -17,7 +17,6 @@ import (
 	cmtos "github.com/cometbft/cometbft/libs/os"
 	"github.com/cometbft/cometbft/libs/service"
 	cmtcons "github.com/cometbft/cometbft/proto/tendermint/consensus"
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 	cmttime "github.com/cometbft/cometbft/types/time"
 )
 
@@ -44,7 +43,7 @@ type EndHeightMessage struct {
 	Height int64 `json:"height"`
 }
 
-type WALMessage any
+type WALMessage interface{}
 
 func init() {
 	cmtjson.RegisterType(msgInfo{}, "tendermint/wal/MsgInfo")
@@ -118,7 +117,7 @@ func (wal *BaseWAL) Group() *auto.Group {
 }
 
 func (wal *BaseWAL) SetLogger(l log.Logger) {
-	wal.Logger = l
+	wal.BaseService.Logger = l
 	wal.group.SetLogger(l)
 }
 
@@ -288,13 +287,12 @@ func (wal *BaseWAL) SearchForEndHeight(
 //
 // Format: 4 bytes CRC sum + 4 bytes length + arbitrary-length value
 type WALEncoder struct {
-	wr  io.Writer
-	buf []byte
+	wr io.Writer
 }
 
 // NewWALEncoder returns a new encoder that writes to wr.
 func NewWALEncoder(wr io.Writer) *WALEncoder {
-	return &WALEncoder{wr: wr}
+	return &WALEncoder{wr}
 }
 
 // Encode writes the custom encoding of v to the stream. It returns an error if
@@ -310,27 +308,24 @@ func (enc *WALEncoder) Encode(v *TimedWALMessage) error {
 		Msg:  pbMsg,
 	}
 
-	size := pv.Size()
-	length := uint32(size)
+	data, err := proto.Marshal(&pv)
+	if err != nil {
+		panic(fmt.Errorf("encode timed wall message failure: %w", err))
+	}
+
+	crc := crc32.Checksum(data, crc32c)
+	length := uint32(len(data))
 	if length > maxMsgSizeBytes {
 		return fmt.Errorf("msg is too big: %d bytes, max: %d bytes", length, maxMsgSizeBytes)
 	}
+	totalLength := 8 + int(length)
 
-	total := 8 + size
-	if cap(enc.buf) < total {
-		enc.buf = make([]byte, total)
-	} else {
-		enc.buf = enc.buf[:total]
-	}
+	msg := make([]byte, totalLength)
+	binary.BigEndian.PutUint32(msg[0:4], crc)
+	binary.BigEndian.PutUint32(msg[4:8], length)
+	copy(msg[8:], data)
 
-	if _, err = pv.MarshalTo(enc.buf[8:]); err != nil {
-		panic(fmt.Errorf("encode timed wal message failure: %w", err))
-	}
-
-	binary.BigEndian.PutUint32(enc.buf[0:4], crc32.Checksum(enc.buf[8:], crc32c))
-	binary.BigEndian.PutUint32(enc.buf[4:8], length)
-
-	_, err = enc.wr.Write(enc.buf)
+	_, err = enc.wr.Write(msg)
 	return err
 }
 
@@ -340,7 +335,7 @@ func IsDataCorruptionError(err error) bool {
 	return ok
 }
 
-// DataCorruptionError is an error that occurs if data on disk was corrupted.
+// DataCorruptionError is an error that occures if data on disk was corrupted.
 type DataCorruptionError struct {
 	cause error
 }
@@ -359,28 +354,33 @@ func (e DataCorruptionError) Cause() error {
 // It will also compare the checksums and make sure data size is equal to the
 // length from the header. If that is not the case, error will be returned.
 type WALDecoder struct {
-	rd     io.Reader
-	header [8]byte
-	buf    []byte
+	rd io.Reader
 }
 
 // NewWALDecoder returns a new decoder that reads from rd.
 func NewWALDecoder(rd io.Reader) *WALDecoder {
-	return &WALDecoder{rd: rd}
+	return &WALDecoder{rd}
 }
 
 // Decode reads the next custom-encoded value from its reader and returns it.
 func (dec *WALDecoder) Decode() (*TimedWALMessage, error) {
-	_, err := io.ReadFull(dec.rd, dec.header[:])
+	b := make([]byte, 4)
+
+	_, err := dec.rd.Read(b)
 	if errors.Is(err, io.EOF) {
-		return nil, io.EOF
+		return nil, err
 	}
 	if err != nil {
-		return nil, DataCorruptionError{fmt.Errorf("failed to read header: %v", err)}
+		return nil, DataCorruptionError{fmt.Errorf("failed to read checksum: %v", err)}
 	}
+	crc := binary.BigEndian.Uint32(b)
 
-	crc := binary.BigEndian.Uint32(dec.header[0:4])
-	length := binary.BigEndian.Uint32(dec.header[4:8])
+	b = make([]byte, 4)
+	_, err = dec.rd.Read(b)
+	if err != nil {
+		return nil, DataCorruptionError{fmt.Errorf("failed to read length: %v", err)}
+	}
+	length := binary.BigEndian.Uint32(b)
 
 	if length > maxMsgSizeBytes {
 		return nil, DataCorruptionError{fmt.Errorf(
@@ -389,32 +389,34 @@ func (dec *WALDecoder) Decode() (*TimedWALMessage, error) {
 			maxMsgSizeBytes)}
 	}
 
-	data := dec.buf
-	if cap(data) < int(length) {
-		data = make([]byte, length)
-		dec.buf = data
-	} else {
-		data = data[:length]
-	}
-	if _, err = io.ReadFull(dec.rd, data); err != nil {
-		return nil, DataCorruptionError{fmt.Errorf("failed to read data: %v", err)}
+	data := make([]byte, length)
+	n, err := dec.rd.Read(data)
+	if err != nil {
+		return nil, DataCorruptionError{fmt.Errorf("failed to read data: %v (read: %d, wanted: %d)", err, n, length)}
 	}
 
 	// check checksum before decoding data
-	if actualCRC := crc32.Checksum(data, crc32c); actualCRC != crc {
+	actualCRC := crc32.Checksum(data, crc32c)
+	if actualCRC != crc {
 		return nil, DataCorruptionError{fmt.Errorf("checksums do not match: read: %v, actual: %v", crc, actualCRC)}
 	}
 
 	res := new(cmtcons.TimedWALMessage)
-	if err = proto.Unmarshal(data, res); err != nil {
+	err = proto.Unmarshal(data, res)
+	if err != nil {
 		return nil, DataCorruptionError{fmt.Errorf("failed to decode data: %v", err)}
 	}
 
 	walMsg, err := WALFromProto(res.Msg)
 	if err != nil {
-		return nil, DataCorruptionError{cmterrors.ErrMsgFromProto{MessageName: "WALMessage", Err: err}}
+		return nil, DataCorruptionError{fmt.Errorf("failed to convert from proto: %w", err)}
 	}
-	return &TimedWALMessage{Time: res.Time, Msg: walMsg}, nil
+	tMsgWal := &TimedWALMessage{
+		Time: res.Time,
+		Msg:  walMsg,
+	}
+
+	return tMsgWal, err
 }
 
 type nilWAL struct{}

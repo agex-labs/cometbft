@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cometbft/cometbft/crypto/bls12381"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/crypto/secp256k1"
 	"github.com/cometbft/cometbft/crypto/tmhash"
@@ -24,18 +23,11 @@ const (
 
 	ABCIPubKeyTypeEd25519   = ed25519.KeyType
 	ABCIPubKeyTypeSecp256k1 = secp256k1.KeyType
-	ABCIPubKeyTypeBls12381  = bls12381.KeyType
 )
 
 var ABCIPubKeyTypesToNames = map[string]string{
 	ABCIPubKeyTypeEd25519:   ed25519.PubKeyName,
 	ABCIPubKeyTypeSecp256k1: secp256k1.PubKeyName,
-}
-
-func init() {
-	if bls12381.Enabled {
-		ABCIPubKeyTypesToNames[ABCIPubKeyTypeBls12381] = bls12381.PubKeyName
-	}
 }
 
 // ConsensusParams contains consensus critical parameters that determine the
@@ -46,7 +38,6 @@ type ConsensusParams struct {
 	Validator ValidatorParams `json:"validator"`
 	Version   VersionParams   `json:"version"`
 	ABCI      ABCIParams      `json:"abci"`
-	Authority AuthorityParams `json:"authority"`
 }
 
 // BlockParams define limits on the block size and gas plus minimum time
@@ -91,13 +82,6 @@ func (a ABCIParams) VoteExtensionsEnabled(h int64) bool {
 	return a.VoteExtensionsEnableHeight <= h
 }
 
-// AuthorityParams holds an opaque authority string to be configured and
-// interpreted by the application for authorizing parameter changes outside of
-// governance. CometBFT only enforces a maximum length.
-type AuthorityParams struct {
-	Authority string `json:"authority"`
-}
-
 // DefaultConsensusParams returns a default ConsensusParams.
 func DefaultConsensusParams() *ConsensusParams {
 	return &ConsensusParams{
@@ -106,7 +90,6 @@ func DefaultConsensusParams() *ConsensusParams {
 		Validator: DefaultValidatorParams(),
 		Version:   DefaultVersionParams(),
 		ABCI:      DefaultABCIParams(),
-		Authority: DefaultAuthorityParams(),
 	}
 }
 
@@ -148,15 +131,6 @@ func DefaultABCIParams() ABCIParams {
 	}
 }
 
-// DefaultAuthorityParams returns a default AuthorityParams with an empty
-// authority. The application is responsible for setting it via InitChain
-// or a parameter update.
-func DefaultAuthorityParams() AuthorityParams {
-	return AuthorityParams{
-		Authority: "",
-	}
-}
-
 func IsValidPubkeyType(params ValidatorParams, pubkeyType string) bool {
 	for i := 0; i < len(params.PubKeyTypes); i++ {
 		if params.PubKeyTypes[i] == pubkeyType {
@@ -166,7 +140,7 @@ func IsValidPubkeyType(params ValidatorParams, pubkeyType string) bool {
 	return false
 }
 
-// ValidateBasic validates the ConsensusParams to ensure all values are within their
+// Validate validates the ConsensusParams to ensure all values are within their
 // allowed limits, and returns an error if they are not.
 func (params ConsensusParams) ValidateBasic() error {
 	if params.Block.MaxBytes == 0 {
@@ -193,7 +167,7 @@ func (params ConsensusParams) ValidateBasic() error {
 	}
 
 	if params.Evidence.MaxAgeDuration <= 0 {
-		return fmt.Errorf("evidence.MaxAgeDuration must be greater than 0 if provided, Got %v",
+		return fmt.Errorf("evidence.MaxAgeDuration must be grater than 0 if provided, Got %v",
 			params.Evidence.MaxAgeDuration)
 	}
 
@@ -203,7 +177,7 @@ func (params ConsensusParams) ValidateBasic() error {
 	}
 	if params.Evidence.MaxBytes > maxBytes {
 		return fmt.Errorf("evidence.MaxBytesEvidence is greater than upper bound, %d > %d",
-			params.Evidence.MaxBytes, maxBytes)
+			params.Evidence.MaxBytes, params.Block.MaxBytes)
 	}
 
 	if params.Evidence.MaxBytes < 0 {
@@ -226,13 +200,6 @@ func (params ConsensusParams) ValidateBasic() error {
 			return fmt.Errorf("params.Validator.PubKeyTypes[%d], %s, is an unknown pubkey type",
 				i, keyType)
 		}
-	}
-
-	// Validate Authority params
-	const maxAuthorityLength = 256
-	if len(params.Authority.Authority) > maxAuthorityLength {
-		return fmt.Errorf("authority exceeds maximum length of %d characters (got %d)",
-			maxAuthorityLength, len(params.Authority.Authority))
 	}
 
 	return nil
@@ -352,9 +319,6 @@ func (params ConsensusParams) Update(params2 *cmtproto.ConsensusParams) Consensu
 	if params2.Abci != nil {
 		res.ABCI.VoteExtensionsEnableHeight = params2.Abci.GetVoteExtensionsEnableHeight()
 	}
-	if params2.Authority != nil {
-		res.Authority.Authority = params2.Authority.Authority
-	}
 	return res
 }
 
@@ -377,9 +341,6 @@ func (params *ConsensusParams) ToProto() cmtproto.ConsensusParams {
 		},
 		Abci: &cmtproto.ABCIParams{
 			VoteExtensionsEnableHeight: params.ABCI.VoteExtensionsEnableHeight,
-		},
-		Authority: &cmtproto.AuthorityParams{
-			Authority: params.Authority.Authority,
 		},
 	}
 }
@@ -404,9 +365,6 @@ func ConsensusParamsFromProto(pbParams cmtproto.ConsensusParams) ConsensusParams
 	}
 	if pbParams.Abci != nil {
 		c.ABCI.VoteExtensionsEnableHeight = pbParams.Abci.GetVoteExtensionsEnableHeight()
-	}
-	if pbParams.Authority != nil {
-		c.Authority.Authority = pbParams.Authority.Authority
 	}
 	return c
 }

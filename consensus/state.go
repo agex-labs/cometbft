@@ -28,8 +28,17 @@ import (
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 	cmttime "github.com/cometbft/cometbft/types/time"
+)
+
+// Consensus sentinel errors
+var (
+	ErrInvalidProposalSignature   = errors.New("error invalid proposal signature")
+	ErrInvalidProposalPOLRound    = errors.New("error invalid proposal POL round")
+	ErrAddingVote                 = errors.New("error adding vote")
+	ErrSignatureFoundInPastBlocks = errors.New("found signature from the same key")
+
+	errPubKeyIsNotSet = errors.New("pubkey is not set. Look for \"Can't get private validator pubkey\" errors")
 )
 
 var msgQueueSize = 1000
@@ -126,8 +135,8 @@ type State struct {
 	// closed when we finish shutting down
 	done chan struct{}
 
-	// synchronous pubsub between consensus state and reactor. state emits
-	// EventNewRoundStep, EventVote, and EventNewConsensusParams
+	// synchronous pubsub between consensus state and reactor.
+	// state only emits EventNewRoundStep and EventVote
 	evsw cmtevents.EventSwitch
 
 	// for reporting metrics
@@ -199,7 +208,7 @@ func NewState(
 
 // SetLogger implements Service.
 func (cs *State) SetLogger(l log.Logger) {
-	cs.Logger = l
+	cs.BaseService.Logger = l
 	cs.timeoutTicker.SetLogger(l)
 }
 
@@ -215,7 +224,7 @@ func StateMetrics(metrics *Metrics) StateOption {
 }
 
 // OfflineStateSyncHeight indicates the height at which the node
-// performed statesync offline and sets the offlineStateSyncHeight field.
+// statesync offline - before booting sets the metrics.
 func OfflineStateSyncHeight(height int64) StateOption {
 	return func(cs *State) { cs.offlineStateSyncHeight = height }
 }
@@ -238,22 +247,15 @@ func (cs *State) GetState() sm.State {
 func (cs *State) GetLastHeight() int64 {
 	cs.mtx.RLock()
 	defer cs.mtx.RUnlock()
-	return cs.Height - 1
+	return cs.RoundState.Height - 1
 }
 
 // GetRoundState returns a shallow copy of the internal consensus state.
-// This function is thread-safe.
 func (cs *State) GetRoundState() *cstypes.RoundState {
 	cs.mtx.RLock()
-	rs := cs.getRoundState()
+	rs := cs.RoundState // copy
 	cs.mtx.RUnlock()
 	return &rs
-}
-
-// getRoundState returns a shallow copy of the internal consensus state.
-// This function is not thread-safe. Use GetRoundState for the thread-safe version.
-func (cs *State) getRoundState() cstypes.RoundState {
-	return cs.RoundState // copy
 }
 
 // GetRoundStateJSON returns a json of RoundState.
@@ -267,7 +269,7 @@ func (cs *State) GetRoundStateJSON() ([]byte, error) {
 func (cs *State) GetRoundStateSimpleJSON() ([]byte, error) {
 	cs.mtx.RLock()
 	defer cs.mtx.RUnlock()
-	return cmtjson.Marshal(cs.RoundStateSimple())
+	return cmtjson.Marshal(cs.RoundState.RoundStateSimple())
 }
 
 // GetValidators returns a copy of the current validators.
@@ -313,7 +315,7 @@ func (cs *State) LoadCommit(height int64) *types.Commit {
 // OnStart loads the latest state via the WAL, and starts the timeout and
 // receive routines.
 func (cs *State) OnStart() error {
-	// We may set the WAL in testing before calling Start, so only OpenWAL if it's
+	// We may set the WAL in testing before calling Start, so only OpenWAL if its
 	// still the nilWAL.
 	if _, ok := cs.wal.(nilWAL); ok {
 		if err := cs.loadWalFile(); err != nil {
@@ -396,14 +398,13 @@ func (cs *State) OnStart() error {
 
 	// schedule the first round!
 	// use GetRoundState so we don't race the receiveRoutine for access
-	rs := cs.GetRoundState()
-	cs.scheduleRound0(rs)
+	cs.scheduleRound0(cs.GetRoundState())
 
 	return nil
 }
 
 // timeoutRoutine: receive requests for timeouts on tickChan and fire timeouts on tockChan
-// receiveRoutine: serializes processing of proposals, block parts, votes; coordinates state transitions
+// receiveRoutine: serializes processing of proposoals, block parts, votes; coordinates state transitions
 func (cs *State) startRoutines(maxSteps int) {
 	err := cs.timeoutTicker.Start()
 	if err != nil {
@@ -438,7 +439,7 @@ func (cs *State) OnStop() {
 	// WAL is stopped in receiveRoutine.
 }
 
-// Wait waits for the main routine to return.
+// Wait waits for the the main routine to return.
 // NOTE: be sure to Stop() the event switch and drain
 // any event channels or this may deadlock
 func (cs *State) Wait() {
@@ -616,7 +617,7 @@ func (cs *State) votesFromExtendedCommit(state sm.State) (*types.VoteSet, error)
 	}
 	vs := ec.ToExtendedVoteSet(state.ChainID, state.LastValidators)
 	if !vs.HasTwoThirdsMajority() {
-		return nil, ErrCommitQuorumNotMet
+		return nil, errors.New("extended commit does not have +2/3 majority")
 	}
 	return vs, nil
 }
@@ -635,7 +636,7 @@ func (cs *State) votesFromSeenCommit(state sm.State) (*types.VoteSet, error) {
 	}
 	vs := commit.ToVoteSet(state.ChainID, state.LastValidators)
 	if !vs.HasTwoThirdsMajority() {
-		return nil, ErrCommitQuorumNotMet
+		return nil, errors.New("commit does not have +2/3 majority")
 	}
 	return vs, nil
 }
@@ -749,9 +750,8 @@ func (cs *State) updateToState(state sm.State) {
 
 	cs.state = state
 
-	// Finally fire events, broadcast RoundState and ConsensusParams
+	// Finally, broadcast RoundState
 	cs.newStep()
-	cs.newConsensusParams()
 }
 
 func (cs *State) newStep() {
@@ -768,14 +768,8 @@ func (cs *State) newStep() {
 			cs.Logger.Error("failed publishing new round step", "err", err)
 		}
 
-		cs.evsw.FireEvent(types.EventNewRoundStep, cs.RoundState)
+		cs.evsw.FireEvent(types.EventNewRoundStep, &cs.RoundState)
 	}
-}
-
-// newConsensusParams notifies event switch subscribers of the current consensus
-// params
-func (cs *State) newConsensusParams() {
-	cs.evsw.FireEvent(types.EventNewConsensusParams, cs.state.ConsensusParams)
 }
 
 //-----------------------------------------
@@ -833,22 +827,21 @@ func (cs *State) receiveRoutine(maxSteps int) {
 			cs.handleTxsAvailable()
 
 		case mi = <-cs.peerMsgQueue:
-			cs.Logger.Debug("Received message from cs.peerMsgQueue", "peer", mi.PeerID)
-
-			// Peer messages are buffered; signed self-messages are handled via
-			// internalMsgQueue with WriteSync.
 			if err := cs.wal.Write(mi); err != nil {
 				cs.Logger.Error("failed writing to WAL", "err", err)
 			}
-
 			// handles proposals, block parts, votes
 			// may generate internal events (votes, complete proposals, 2/3 majorities)
 			cs.handleMsg(mi)
 
 		case mi = <-cs.internalMsgQueue:
-			cs.Logger.Debug("Received message from cs.internalMsgQueue", "peer_id", mi.PeerID)
-
-			cs.writeInternalMsgToWAL(mi)
+			err := cs.wal.WriteSync(mi) // NOTE: fsync
+			if err != nil {
+				panic(fmt.Sprintf(
+					"failed to write %v msg to consensus WAL due to %v; check your file system and restart the node",
+					mi, err,
+				))
+			}
 
 			if _, ok := mi.Msg.(*VoteMessage); ok {
 				// we actually want to simulate failing during
@@ -877,46 +870,16 @@ func (cs *State) receiveRoutine(maxSteps int) {
 	}
 }
 
-// writeInternalMsgToWAL persists local messages with per-type durability.
-func (cs *State) writeInternalMsgToWAL(mi msgInfo) {
-	switch mi.Msg.(type) {
-	case *VoteMessage, *ProposalMessage:
-		// Signed messages must hit disk before processing.
-		if err := cs.wal.WriteSync(mi); err != nil {
-			panic(fmt.Errorf(
-				"failed to write %v msg to consensus WAL; check your file system and restart the node: %w",
-				mi, err,
-			))
-		}
-	case *ingestVerifiedBlockRequest:
-		// Not replayed via WAL.
-	case *BlockPartMessage:
-		// Unsigned block parts use buffered WAL writes.
-		if err := cs.wal.Write(mi); err != nil {
-			panic(fmt.Errorf(
-				"failed to write %v msg to consensus WAL; check your file system and restart the node: %w",
-				mi, err,
-			))
-		}
-	default:
-		// New internal message types must be handled explicitly.
-		panic(fmt.Errorf("unexpected internal message type: %T", mi.Msg))
-	}
-}
-
 // state transitions on complete-proposal, 2/3-any, 2/3-one
 func (cs *State) handleMsg(mi msgInfo) {
 	cs.mtx.Lock()
 	defer cs.mtx.Unlock()
-
 	var (
 		added bool
 		err   error
 	)
 
 	msg, peerID := mi.Msg, mi.PeerID
-
-	cs.Logger.Debug("State.handleMsg", "peer_id", string(peerID), "msg", msg)
 
 	switch msg := msg.(type) {
 	case *ProposalMessage:
@@ -928,7 +891,7 @@ func (cs *State) handleMsg(mi msgInfo) {
 		// if the proposal is complete, we'll enterPrevote or tryFinalizeCommit
 		added, err = cs.addProposalBlockPart(msg, peerID)
 
-		// We unlock here to yield to any routines that need to read the RoundState.
+		// We unlock here to yield to any routines that need to read the the RoundState.
 		// Previously, this code held the lock from the point at which the final block
 		// part was received until the block executed against the application.
 		// This prevented the reactor from being able to retrieve the most updated
@@ -960,7 +923,7 @@ func (cs *State) handleMsg(mi msgInfo) {
 		}
 
 	case *VoteMessage:
-		// attempt to add the vote and dupeout the validator if it's a duplicate signature
+		// attempt to add the vote and dupeout the validator if its a duplicate signature
 		// if the vote gives us a 2/3-any or 2/3-one, we transition
 		added, err = cs.tryAddVote(msg.Vote, peerID)
 		if added {
@@ -982,8 +945,6 @@ func (cs *State) handleMsg(mi msgInfo) {
 		// the peer is sending us CatchupCommit precommits.
 		// We could make note of this and help filter in broadcastHasVoteMessage().
 
-	case *ingestVerifiedBlockRequest:
-		cs.handleIngestVerifiedBlockRequest(msg)
 	default:
 		cs.Logger.Error("unknown msg type", "type", fmt.Sprintf("%T", msg))
 		return
@@ -1042,12 +1003,11 @@ func (cs *State) handleTimeout(ti timeoutInfo, rs cstypes.RoundState) {
 			cs.Logger.Error("failed publishing timeout wait", "err", err)
 		}
 
-		cs.emitPrecommitTimeoutMetrics(ti.Round)
 		cs.enterPrecommit(ti.Height, ti.Round)
 		cs.enterNewRound(ti.Height, ti.Round+1)
 
 	default:
-		panic(cmterrors.ErrInvalidField{Field: "timeout_step"})
+		panic(fmt.Sprintf("invalid timeout step: %v", ti.Step))
 	}
 }
 
@@ -1132,10 +1092,6 @@ func (cs *State) enterNewRound(height int64, round int32) {
 		"proposer", propAddress,
 	)
 
-	if round > 0 && !cs.replayMode {
-		cs.metrics.MarkRoundIncremented(prevStep)
-	}
-
 	cs.Votes.SetRound(cmtmath.SafeAddInt32(round, 1)) // also track next round (round+1) to allow round-skipping
 	cs.TriggeredTimeoutPrecommit = false
 
@@ -1219,7 +1175,7 @@ func (cs *State) enterPropose(height int64, round int32) {
 	if cs.privValidatorPubKey == nil {
 		// If this node is a validator & proposer in the current round, it will
 		// miss the opportunity to create a block.
-		logger.Error("propose step; empty priv validator public key", "err", ErrPubKeyIsNotSet)
+		logger.Error("propose step; empty priv validator public key", "err", errPubKeyIsNotSet)
 		return
 	}
 
@@ -1320,7 +1276,7 @@ func (cs *State) isProposalComplete() bool {
 // CONTRACT: cs.privValidator is not nil.
 func (cs *State) createProposalBlock(ctx context.Context) (*types.Block, error) {
 	if cs.privValidator == nil {
-		return nil, ErrNilPrivValidator
+		return nil, errors.New("entered createProposalBlock with privValidator being nil")
 	}
 
 	// TODO(sergio): wouldn't it be easier if CreateProposalBlock accepted cs.LastCommit directly?
@@ -1336,13 +1292,13 @@ func (cs *State) createProposalBlock(ctx context.Context) (*types.Block, error) 
 		lastExtCommit = cs.LastCommit.MakeExtendedCommit(cs.state.ConsensusParams.ABCI)
 
 	default: // This shouldn't happen.
-		return nil, ErrProposalWithoutPreviousCommit
+		return nil, errors.New("propose step; cannot propose anything without commit for the previous block")
 	}
 
 	if cs.privValidatorPubKey == nil {
 		// If this node is a validator & proposer in the current round, it will
 		// miss the opportunity to create a block.
-		return nil, fmt.Errorf("propose step; empty priv validator public key, error: %w", ErrPubKeyIsNotSet)
+		return nil, fmt.Errorf("propose step; empty priv validator public key, error: %w", errPubKeyIsNotSet)
 	}
 
 	proposerAddr := cs.privValidatorPubKey.Address()
@@ -1388,6 +1344,7 @@ func (cs *State) defaultDoPrevote(height int64, round int32) {
 	logger := cs.Logger.With("height", height, "round", round)
 
 	// If a block is locked, prevote that.
+	// TODO(CORE-434): Incorporate fix from Proposer-based Timestamp.
 	if cs.LockedBlock != nil {
 		logger.Debug("prevote step; already locked on a block; prevoting locked block")
 		cs.signAddVote(cmtproto.PrevoteType, cs.LockedBlock.Hash(), cs.LockedBlockParts.Header(), nil)
@@ -1407,6 +1364,59 @@ func (cs *State) defaultDoPrevote(height int64, round int32) {
 		// ProposalBlock is invalid, prevote nil.
 		logger.Error("prevote step: consensus deems this block invalid; prevoting nil",
 			"err", err)
+		cs.signAddVote(cmtproto.PrevoteType, nil, types.PartSetHeader{}, nil)
+		return
+	}
+
+	/// The following implements line 28 - 33 of algorithm:
+	//
+	// 	upon ⟨PROPOSAL, h_p, round_p, v, vr⟩ from proposer(h_p, round_p)
+	// 	AND 2f + 1 ⟨PREVOTE, h_p, vr, id(v)⟩
+	// 	while step_p = propose ∧ (vr ≥ 0 ∧ vr < round_p) do {
+	// 	  if valid(v) ∧ (lockedRound_p ≤ vr ∨ lockedValue_p = v) {
+	// 		  broadcast ⟨PREVOTE, h_p, round_p, id(v)⟩
+	// 	  } else {
+	// 		  broadcast ⟨PREVOTE, h_p, round_p, nil⟩
+	// 	  }
+	// 	  step_p ← prevote
+	//  }
+	//
+	// Determine if the proposed block has a sane, non-nil proof-of-lock.
+	if cs.Proposal.POLRound >= 0 && cs.Proposal.POLRound < cs.Round {
+		// Validate the proof-of-lock using known prevotes.
+		blockID, ok := cs.Votes.Prevotes(cs.Proposal.POLRound).TwoThirdsMajority()
+		if ok && cs.ProposalBlock.HashesTo(blockID.Hash) {
+			// Validate the proof-of-lock round is at least as new as the possible locked round.
+			// (vr >= 0, vr > round_p, 2f+1 prevotes at round vr, lockedRound_p <= vr) execute 30.
+			// Note we skipped the `valid(v)`` check, since at POLRound we've witnessed 2/3+ prevotes for `v`.
+			// This means 1/3+ honest validators have accepted the block.
+			if cs.Proposal.POLRound >= cs.LockedRound {
+				logger.Debug("prevote step: ProposalBlock POLRound >= LockedRound; prevoting the block")
+				cs.signAddVote(cmtproto.PrevoteType, cs.ProposalBlock.Hash(), cs.ProposalBlockParts.Header(), nil)
+				return
+			}
+
+			// TODO(CORE-434): The following implements the canonical Tendermint algorithm, but the condition
+			// is never true due to locked block logic (line 1275) above, a known bug in current implementation.
+			// Uncomment the following when locked block logic is fixed.
+			//
+			// Validate the proposed block is equal to our locked block.
+			// (vr >= 0, vr > round_p, 2f+1 prevotes at round vr, lockedRound_p <= vr) execute 30.
+			// if cs.ProposalBlock.HashesTo(cs.LockedBlock.Hash()) {
+			// 	logger.Debug("prevote step: ProposalBlock matches our locked block; prevoting the block")
+			// 	cs.signAddVote(cmtproto.PrevoteType, cs.ProposalBlock.Hash(), cs.ProposalBlockParts.Header())
+			// 	return
+			// }
+
+			// Proof-of-lock is before our locked round.
+			// (else case on line 31) execute line 32.
+			logger.Debug("prevote step: ProposalBlock POLRound < LockedRound; prevoting nil")
+			cs.signAddVote(cmtproto.PrevoteType, nil, types.PartSetHeader{}, nil)
+			return
+		}
+
+		// Could not validate proof-of-lock +2/3 majority. Prevote nil even if the block is valid.
+		logger.Debug("prevote step: ProposalBlock proof-of-lock not validated; prevoting nil")
 		cs.signAddVote(cmtproto.PrevoteType, nil, types.PartSetHeader{}, nil)
 		return
 	}
@@ -1692,7 +1702,7 @@ func (cs *State) enterCommit(height int64, commitRound int32) {
 				logger.Error("failed publishing valid block", "err", err)
 			}
 
-			cs.evsw.FireEvent(types.EventValidBlock, cs.RoundState)
+			cs.evsw.FireEvent(types.EventValidBlock, &cs.RoundState)
 		}
 	}
 }
@@ -1756,8 +1766,6 @@ func (cs *State) finalizeCommit(height int64) {
 		panic(fmt.Errorf("+2/3 committed an invalid block: %w", err))
 	}
 
-	cs.calculatePrecommitMessageDelayMetrics()
-
 	logger.Info(
 		"finalizing commit of block",
 		"hash", log.NewLazyBlockHash(block),
@@ -1812,9 +1820,8 @@ func (cs *State) finalizeCommit(height int64) {
 	stateCopy := cs.state.Copy()
 
 	// Execute and commit the block, update and save the state, and update the mempool.
-	// We use apply verified block here because we have verified the block in this function already.
-	// NOTE The block.AppHash won't reflect these txs until the next block.
-	stateCopy, err := cs.blockExec.ApplyVerifiedBlock(
+	// NOTE The block.AppHash wont reflect these txs until the next block.
+	stateCopy, err := cs.blockExec.ApplyBlock(
 		stateCopy,
 		types.BlockID{
 			Hash:          block.Hash(),
@@ -1878,7 +1885,7 @@ func (cs *State) recordMetrics(height int64, block *types.Block) {
 		if cs.privValidator != nil {
 			if cs.privValidatorPubKey == nil {
 				// Metrics won't be updated, but it's not critical.
-				cs.Logger.Error(fmt.Sprintf("recordMetrics: %v", ErrPubKeyIsNotSet))
+				cs.Logger.Error(fmt.Sprintf("recordMetrics: %v", errPubKeyIsNotSet))
 			} else {
 				address = cs.privValidatorPubKey.Address()
 			}
@@ -1915,7 +1922,7 @@ func (cs *State) recordMetrics(height int64, block *types.Block) {
 	)
 	for _, ev := range block.Evidence.Evidence {
 		if dve, ok := ev.(*types.DuplicateVoteEvidence); ok {
-			if _, val := cs.Validators.GetByAddressMut(dve.VoteA.ValidatorAddress); val != nil {
+			if _, val := cs.Validators.GetByAddress(dve.VoteA.ValidatorAddress); val != nil {
 				byzantineValidatorsCount++
 				byzantineValidatorsPower += val.VotingPower
 			}
@@ -1933,8 +1940,8 @@ func (cs *State) recordMetrics(height int64, block *types.Block) {
 		}
 	}
 
-	cs.metrics.NumTxs.Set(float64(len(block.Txs)))
-	cs.metrics.TotalTxs.Add(float64(len(block.Txs)))
+	cs.metrics.NumTxs.Set(float64(len(block.Data.Txs)))
+	cs.metrics.TotalTxs.Add(float64(len(block.Data.Txs)))
 	cs.metrics.BlockSizeBytes.Set(float64(block.Size()))
 	cs.metrics.ChainSizeBytes.Add(float64(block.Size()))
 	cs.metrics.CommittedHeight.Set(float64(block.Height))
@@ -1967,15 +1974,6 @@ func (cs *State) defaultSetProposal(proposal *types.Proposal) error {
 		types.ProposalSignBytes(cs.state.ChainID, p), proposal.Signature,
 	) {
 		return ErrInvalidProposalSignature
-	}
-
-	// Validate the proposed block size, derived from its PartSetHeader
-	maxBytes := cs.state.ConsensusParams.Block.MaxBytes
-	if maxBytes == -1 {
-		maxBytes = int64(types.MaxBlockSizeBytes)
-	}
-	if int64(proposal.BlockID.PartSetHeader.Total) > (maxBytes-1)/int64(types.BlockPartSizeBytes)+1 {
-		return ErrProposalTooManyParts
 	}
 
 	proposal.Signature = p.Signature
@@ -2060,19 +2058,6 @@ func (cs *State) addProposalBlockPart(msg *BlockPartMessage, peerID p2p.ID) (add
 			return added, err
 		}
 
-		if block.Height != cs.Height {
-			return added, fmt.Errorf(
-				"proposal block height mismatch: block.Height=%d, cs.Height=%d",
-				block.Height, cs.Height,
-			)
-		}
-		if cs.Proposal != nil && block.Height != cs.Proposal.Height {
-			return added, fmt.Errorf(
-				"proposal block height mismatch: block.Height=%d, proposal.Height=%d",
-				block.Height, cs.Proposal.Height,
-			)
-		}
-
 		cs.ProposalBlock = block
 
 		// NOTE: it's possible to receive complete proposal blocks for future rounds without having the proposal
@@ -2120,7 +2105,7 @@ func (cs *State) handleCompleteProposal(blockHeight int64) {
 	}
 }
 
-// Attempt to add the vote. if it's a duplicate signature, dupeout the validator
+// Attempt to add the vote. if its a duplicate signature, dupeout the validator
 func (cs *State) tryAddVote(vote *types.Vote, peerID p2p.ID) (bool, error) {
 	added, err := cs.addVote(vote, peerID)
 	// NOTE: some of these errors are swallowed here
@@ -2131,7 +2116,7 @@ func (cs *State) tryAddVote(vote *types.Vote, peerID p2p.ID) (bool, error) {
 		//nolint: gocritic
 		if voteErr, ok := err.(*types.ErrVoteConflictingVotes); ok {
 			if cs.privValidatorPubKey == nil {
-				return false, ErrPubKeyIsNotSet
+				return false, errPubKeyIsNotSet
 			}
 
 			if bytes.Equal(vote.ValidatorAddress, cs.privValidatorPubKey.Address()) {
@@ -2174,14 +2159,13 @@ func (cs *State) tryAddVote(vote *types.Vote, peerID p2p.ID) (bool, error) {
 
 func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error) {
 	cs.Logger.Debug(
-		"Adding vote",
+		"adding vote",
 		"vote_height", vote.Height,
 		"vote_type", vote.Type,
 		"val_index", vote.ValidatorIndex,
 		"cs_height", cs.Height,
 		"extLen", len(vote.Extension),
 		"extSigLen", len(vote.ExtensionSignature),
-		"peer_id", peerID,
 	)
 
 	if vote.Height < cs.Height || (vote.Height == cs.Height && vote.Round < cs.Round) {
@@ -2199,7 +2183,7 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 
 		added, err = cs.LastCommit.AddVote(vote)
 		if !added {
-			// If the vote wasn't added but there's no error, it's a duplicate vote
+			// If the vote wasnt added but there's no error, its a duplicate vote
 			if err == nil {
 				cs.metrics.DuplicateVote.Add(1)
 			}
@@ -2251,14 +2235,6 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 			// Here, we verify the signature of the vote extension included in the vote
 			// message.
 			_, val := cs.state.Validators.GetByIndex(vote.ValidatorIndex)
-			if val == nil { // TODO: we should disconnect from this malicious peer
-				valsCount := cs.state.Validators.Size()
-				cs.Logger.Info("Peer sent us vote with invalid ValidatorIndex",
-					"peer", peerID,
-					"validator_index", vote.ValidatorIndex,
-					"len_validators", valsCount)
-				return added, ErrInvalidVote{Reason: fmt.Sprintf("ValidatorIndex %d is out of bounds [0, %d)", vote.ValidatorIndex, valsCount)}
-			}
 			if err := vote.VerifyExtension(cs.state.ChainID, val.PubKey); err != nil {
 				return false, err
 			}
@@ -2269,16 +2245,16 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 				return false, err
 			}
 		}
-	} else if len(vote.Extension) > 0 || len(vote.ExtensionSignature) > 0 {
+	} else {
 		// Vote extensions are not enabled on the network.
 		// Reject the vote, as it is malformed
 		//
 		// TODO punish a peer if it sent a vote with an extension when the feature
 		// is disabled on the network.
 		// https://github.com/tendermint/tendermint/issues/8565
-
-		return false, fmt.Errorf("received vote with vote extension for height %v (extensions disabled) from peer ID %s", vote.Height, peerID)
-
+		if len(vote.Extension) > 0 || len(vote.ExtensionSignature) > 0 {
+			return false, fmt.Errorf("received vote with vote extension for height %v (extensions disabled) from peer ID %s", vote.Height, peerID)
+		}
 	}
 
 	height := cs.Height
@@ -2355,7 +2331,7 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 					cs.ProposalBlockParts = types.NewPartSetFromHeader(blockID.PartSetHeader)
 				}
 
-				cs.evsw.FireEvent(types.EventValidBlock, cs.RoundState)
+				cs.evsw.FireEvent(types.EventValidBlock, &cs.RoundState)
 				if err := cs.eventBus.PublishEventValidBlock(cs.RoundStateEvent()); err != nil {
 					return added, err
 				}
@@ -2418,7 +2394,7 @@ func (cs *State) addVote(vote *types.Vote, peerID p2p.ID) (added bool, err error
 	return added, err
 }
 
-// CONTRACT: cs.privValidator and cs.privValidatorPubKey are not nil.
+// CONTRACT: cs.privValidator is not nil.
 func (cs *State) signVote(
 	msgType cmtproto.SignedMsgType,
 	hash []byte,
@@ -2432,7 +2408,7 @@ func (cs *State) signVote(
 	}
 
 	if cs.privValidatorPubKey == nil {
-		return nil, ErrPubKeyIsNotSet
+		return nil, errPubKeyIsNotSet
 	}
 
 	addr := cs.privValidatorPubKey.Address()
@@ -2463,7 +2439,7 @@ func (cs *State) signVote(
 
 	recoverable, err := types.SignAndCheckVote(vote, cs.privValidator, cs.state.ChainID, extEnabled && (msgType == cmtproto.PrecommitType))
 	if err != nil && !recoverable {
-		panic(fmt.Sprintf("non-recoverable error when signing vote %v: %v", vote, err))
+		panic(fmt.Sprintf("non-recoverable error when signing vote (%d/%d)", vote.Height, vote.Round))
 	}
 
 	return vote, err
@@ -2504,7 +2480,7 @@ func (cs *State) signAddVote(
 
 	if cs.privValidatorPubKey == nil {
 		// Vote won't be signed, but it's not critical.
-		cs.Logger.Error(fmt.Sprintf("signAddVote: %v", ErrPubKeyIsNotSet))
+		cs.Logger.Error(fmt.Sprintf("signAddVote: %v", errPubKeyIsNotSet))
 		return
 	}
 
@@ -2570,61 +2546,6 @@ func (cs *State) checkDoubleSigningRisk(height int64) error {
 	return nil
 }
 
-// emitPrecommitTimeoutMetrics calculates and emits metrics for votes collected
-// during the precommit wait period.
-func (cs *State) emitPrecommitTimeoutMetrics(round int32) {
-	// Count votes and accumulate voting power from precommits
-	// (these are the votes collected during the precommit wait period)
-	totalVotesCollected := 0
-	totalVotingPowerCollected := int64(0)
-
-	for _, vote := range cs.Votes.Precommits(round).List() {
-		totalVotesCollected++
-		_, val := cs.Validators.GetByAddress(vote.ValidatorAddress)
-		if val != nil {
-			totalVotingPowerCollected += val.VotingPower
-		}
-	}
-
-	// Calculate stake percentage of votes collected during TimeoutCommit
-	totalPossibleVotingPower := cs.Validators.TotalVotingPower()
-	var stakePercentage float64
-	if totalPossibleVotingPower > 0 {
-		stakePercentage = float64(totalVotingPowerCollected) / float64(totalPossibleVotingPower)
-	}
-
-	// Emit metrics showing what was collected during TimeoutCommit
-	cs.metrics.PrecommitsCounted.Set(float64(totalVotesCollected))
-	cs.metrics.PrecommitsStakingPercentage.Set(stakePercentage)
-
-	cs.Logger.Debug("emitted post-quorum precommit metrics",
-		"votes_collected", totalVotesCollected,
-		"stake_percentage", stakePercentage)
-}
-
-func (cs *State) calculatePrecommitMessageDelayMetrics() {
-	if cs.Proposal == nil {
-		return
-	}
-
-	ps := cs.Votes.Precommits(cs.Round)
-	pl := ps.List()
-
-	sort.Slice(pl, func(i, j int) bool {
-		return pl[i].Timestamp.Before(pl[j].Timestamp)
-	})
-
-	var votingPowerSeen int64
-	for _, v := range pl {
-		_, val := cs.Validators.GetByAddress(v.ValidatorAddress)
-		votingPowerSeen += val.VotingPower
-		if votingPowerSeen >= cs.Validators.TotalVotingPower()*2/3+1 {
-			cs.metrics.QuorumPrecommitDelay.With("proposer_address", cs.Validators.GetProposer().Address.String()).Set(v.Timestamp.Sub(cs.Proposal.Timestamp).Seconds())
-			break
-		}
-	}
-}
-
 func (cs *State) calculatePrevoteMessageDelayMetrics() {
 	if cs.Proposal == nil {
 		return
@@ -2639,7 +2560,7 @@ func (cs *State) calculatePrevoteMessageDelayMetrics() {
 
 	var votingPowerSeen int64
 	for _, v := range pl {
-		_, val := cs.Validators.GetByAddressMut(v.ValidatorAddress)
+		_, val := cs.Validators.GetByAddress(v.ValidatorAddress)
 		votingPowerSeen += val.VotingPower
 		if votingPowerSeen >= cs.Validators.TotalVotingPower()*2/3+1 {
 			cs.metrics.QuorumPrevoteDelay.With("proposer_address", cs.Validators.GetProposer().Address.String()).Set(v.Timestamp.Sub(cs.Proposal.Timestamp).Seconds())

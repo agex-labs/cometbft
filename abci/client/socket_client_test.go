@@ -20,7 +20,8 @@ import (
 )
 
 func TestCalls(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	app := types.BaseApplication{}
 
 	_, c := setupClientServer(t, app)
@@ -161,12 +162,13 @@ func (slowApp) CheckTx(context.Context, *types.RequestCheckTx) (*types.ResponseC
 	return &types.ResponseCheckTx{}, nil
 }
 
-// TestCallbackInvokedWhenSetLate ensures that the callback is invoked when
+// TestCallbackInvokedWhenSetLaet ensures that the callback is invoked when
 // set after the client completes the call into the app. Currently this
 // test relies on the callback being allowed to be invoked twice if set multiple
 // times, once when set early and once when set late.
 func TestCallbackInvokedWhenSetLate(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
@@ -200,13 +202,14 @@ type blockedABCIApplication struct {
 
 func (b blockedABCIApplication) CheckTxAsync(ctx context.Context, r *types.RequestCheckTx) (*types.ResponseCheckTx, error) {
 	b.wg.Wait()
-	return b.CheckTx(ctx, r)
+	return b.BaseApplication.CheckTx(ctx, r)
 }
 
 // TestCallbackInvokedWhenSetEarly ensures that the callback is invoked when
 // set before the client completes the call into the app.
 func TestCallbackInvokedWhenSetEarly(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	wg := &sync.WaitGroup{}
 	wg.Add(1)

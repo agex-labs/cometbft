@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cometbft/cometbft/crypto"
 	"github.com/cometbft/cometbft/types"
@@ -13,16 +12,7 @@ import (
 //-----------------------------------------------------
 // Validate block
 
-type blockValidationOptions struct {
-	blockTimeTolerance         time.Duration
-	skipLastCommitVerification bool
-}
-
-func validateBlock(state State, block *types.Block, opts ...func(*blockValidationOptions)) error {
-	var vopts blockValidationOptions
-	for _, o := range opts {
-		o(&vopts)
-	}
+func validateBlock(state State, block *types.Block) error {
 	// Validate internal consistency.
 	if err := block.ValidateBasic(); err != nil {
 		return err
@@ -97,7 +87,7 @@ func validateBlock(state State, block *types.Block, opts ...func(*blockValidatio
 		if len(block.LastCommit.Signatures) != 0 {
 			return errors.New("initial block can't have LastCommit signatures")
 		}
-	} else if !vopts.skipLastCommitVerification {
+	} else {
 		// LastCommit.Signatures length is checked in VerifyCommit.
 		if err := state.LastValidators.VerifyCommit(
 			state.ChainID, state.LastBlockID, block.Height-1, block.LastCommit); err != nil {
@@ -121,12 +111,6 @@ func validateBlock(state State, block *types.Block, opts ...func(*blockValidatio
 	}
 
 	// Validate block Time
-	if tol := vopts.blockTimeTolerance; tol > 0 && !block.Time.Before(time.Now().Add(tol)) {
-		return fmt.Errorf(
-			"block time %v is too far in the future (wall clock %v + tolerance %v)",
-			block.Time, time.Now(), tol,
-		)
-	}
 	switch {
 	case block.Height > state.InitialHeight:
 		if !block.Time.After(state.LastBlockTime) {
@@ -135,11 +119,7 @@ func validateBlock(state State, block *types.Block, opts ...func(*blockValidatio
 				state.LastBlockTime,
 			)
 		}
-
-		medianTime, err := MedianTime(block.LastCommit, state.LastValidators)
-		if err != nil {
-			return fmt.Errorf("error validating block while calculating median time: %w", err)
-		}
+		medianTime := MedianTime(block.LastCommit, state.LastValidators)
 		if !block.Time.Equal(medianTime) {
 			return fmt.Errorf("invalid block time. Expected %v, got %v",
 				medianTime,

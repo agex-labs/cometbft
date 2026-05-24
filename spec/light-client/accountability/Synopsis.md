@@ -4,12 +4,12 @@
  A TLA+ specification of a simplified Tendermint consensus algorithm, tuned for
  fork accountability. The simplifications are as follows:
 
-- the protocol runs for one height, that is, one-shot consensus
+- the procotol runs for one height, that is, one-shot consensus
 
 - this specification focuses on safety, so timeouts are modelled with
    with non-determinism
 
-- the proposer function is non-deterministic, no fairness is assumed
+- the proposer function is non-determinstic, no fairness is assumed
 
 - the messages by the faulty processes are injected right in the initial states
 

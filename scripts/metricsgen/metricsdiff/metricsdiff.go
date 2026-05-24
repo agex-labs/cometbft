@@ -15,7 +15,6 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
-	"github.com/prometheus/common/model"
 )
 
 func init() {
@@ -68,7 +67,7 @@ func main() {
 	defer fa.Close()
 	fb, err := os.Open(flag.Arg(1))
 	if err != nil {
-		log.Fatalf("Open: %v", err) //nolint:gocritic
+		log.Fatalf("Open: %v", err)
 	}
 	defer fb.Close()
 	md, err := DiffFromReaders(fa, fb)
@@ -81,7 +80,7 @@ func main() {
 // DiffFromReaders parses the metrics present in the readers a and b and
 // determines which metrics were added and removed in b.
 func DiffFromReaders(a, b io.Reader) (Diff, error) {
-	parser := expfmt.NewTextParser(model.LegacyValidation)
+	var parser expfmt.TextParser
 	amf, err := parser.TextToMetricFamilies(a)
 	if err != nil {
 		return Diff{}, err

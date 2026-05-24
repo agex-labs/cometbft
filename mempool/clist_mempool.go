@@ -3,7 +3,7 @@ package mempool
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +26,8 @@ import (
 type CListMempool struct {
 	height   atomic.Int64 // the last block Update()'d to
 	txsBytes atomic.Int64 // total size of mempool, in bytes
+	// the last block timestamp Update()'d to. Note that we want to use a pointer here to ensure that each new assignment points to a different instance of the timestamp.
+	timestamp *time.Time
 
 	// notify listeners (ie. consensus) when txs are available
 	notifiedTxsAvailable atomic.Bool
@@ -42,8 +44,11 @@ type CListMempool struct {
 	txs          *clist.CList // concurrent linked-list of good txs
 	proxyAppConn proxy.AppConnMempool
 
-	// Keeps track of the rechecking process.
-	recheck *recheck
+	// Track whether we're rechecking txs.
+	// These are not protected by a mutex and are expected to be mutated in
+	// serial (ie. by abci responses which are called in serial).
+	recheckCursor *clist.CElement // next expected response
+	recheckEnd    *clist.CElement // re-checking stops here
 
 	// Map for quick access to txs to record sender in CheckTx.
 	// txsMap: txKey -> CElement
@@ -70,13 +75,16 @@ func NewCListMempool(
 	height int64,
 	options ...CListMempoolOption,
 ) *CListMempool {
+	timestamp := time.Unix(0, 0)
 	mp := &CListMempool{
-		config:       cfg,
-		proxyAppConn: proxyAppConn,
-		txs:          clist.New(),
-		recheck:      newRecheck(),
-		logger:       log.NewNopLogger(),
-		metrics:      NopMetrics(),
+		config:        cfg,
+		proxyAppConn:  proxyAppConn,
+		txs:           clist.New(),
+		timestamp:     &timestamp,
+		recheckCursor: nil,
+		recheckEnd:    nil,
+		logger:        log.NewNopLogger(),
+		metrics:       NopMetrics(),
 	}
 	mp.height.Store(height)
 
@@ -115,7 +123,7 @@ func (mem *CListMempool) removeAllTxs() {
 		e.DetachPrev()
 	}
 
-	mem.txsMap.Range(func(key, _ any) bool {
+	mem.txsMap.Range(func(key, _ interface{}) bool {
 		mem.txsMap.Delete(key)
 		return true
 	})
@@ -152,9 +160,6 @@ func WithMetrics(metrics *Metrics) CListMempoolOption {
 
 // Safe for concurrent use by multiple goroutines.
 func (mem *CListMempool) Lock() {
-	if mem.recheck.setRecheckFull() {
-		mem.logger.Debug("the state of recheckFull has flipped")
-	}
 	mem.updateMtx.Lock()
 }
 
@@ -175,18 +180,13 @@ func (mem *CListMempool) SizeBytes() int64 {
 
 // Lock() must be help by the caller during execution.
 func (mem *CListMempool) FlushAppConn() error {
-	err := mem.proxyAppConn.Flush(context.TODO())
-	if err != nil {
-		return ErrFlushAppConn{Err: err}
-	}
-
-	return nil
+	return mem.proxyAppConn.Flush(context.TODO())
 }
 
 // XXX: Unsafe! Calling Flush may leave mempool in inconsistent state.
 func (mem *CListMempool) Flush() {
-	mem.updateMtx.Lock()
-	defer mem.updateMtx.Unlock()
+	mem.updateMtx.RLock()
+	defer mem.updateMtx.RUnlock()
 
 	mem.txsBytes.Store(0)
 	mem.cache.Reset()
@@ -232,7 +232,6 @@ func (mem *CListMempool) CheckTx(
 	txSize := len(tx)
 
 	if err := mem.isFull(txSize); err != nil {
-		mem.metrics.RejectedTxs.Add(1)
 		return err
 	}
 
@@ -245,17 +244,18 @@ func (mem *CListMempool) CheckTx(
 
 	if mem.preCheck != nil {
 		if err := mem.preCheck(tx); err != nil {
-			return ErrPreCheck{Err: err}
+			return ErrPreCheck{
+				Reason: err,
+			}
 		}
 	}
 
 	// NOTE: proxyAppConn may error if tx buffer is full
 	if err := mem.proxyAppConn.Error(); err != nil {
-		return ErrAppConnMempool{Err: err}
+		return err
 	}
 
 	if !mem.cache.Push(tx) { // if the transaction already exists in the cache
-		mem.metrics.AlreadyReceivedTxs.Add(1)
 		// Record a new sender for a tx we've already seen.
 		// Note it's possible a tx is still in the cache but no longer in the mempool
 		// (eg. after committing a block, txs are removed from mempool but not cache),
@@ -271,7 +271,7 @@ func (mem *CListMempool) CheckTx(
 
 	reqRes, err := mem.proxyAppConn.CheckTxAsync(context.TODO(), &abci.RequestCheckTx{Tx: tx})
 	if err != nil {
-		panic(fmt.Errorf("CheckTx request for tx %s failed: %w", log.NewLazySprintf("%v", tx.Hash()), err))
+		return err
 	}
 	reqRes.SetCallback(mem.reqResCb(tx, txInfo, cb))
 
@@ -288,34 +288,15 @@ func (mem *CListMempool) CheckTx(
 // When rechecking, we don't need the peerID, so the recheck callback happens
 // here.
 func (mem *CListMempool) globalCb(req *abci.Request, res *abci.Response) {
-	switch r := req.Value.(type) {
-	case *abci.Request_CheckTx:
-		// Process only Recheck responses.
-		if r.CheckTx.Type != abci.CheckTxType_Recheck {
-			return
-		}
-	default:
-		// ignore other type of requests
+	if mem.recheckCursor == nil {
 		return
 	}
 
-	switch r := res.Value.(type) {
-	case *abci.Response_CheckTx:
-		tx := types.Tx(req.GetCheckTx().Tx)
-		if mem.recheck.done() {
-			mem.logger.Error("rechecking has finished; discard late recheck response",
-				"tx", log.NewLazySprintf("%v", tx.Key()))
-			return
-		}
-		mem.metrics.RecheckTimes.Add(1)
-		mem.resCbRecheck(tx, r.CheckTx)
+	mem.metrics.RecheckTimes.Add(1)
+	mem.resCbRecheck(req, res)
 
-		// update metrics
-		mem.metrics.Size.Set(float64(mem.Size()))
-
-	default:
-		// ignore other messages
-	}
+	// update metrics
+	mem.metrics.Size.Set(float64(mem.Size()))
 }
 
 // Request specific callback that should be set on individual reqRes objects
@@ -333,9 +314,9 @@ func (mem *CListMempool) reqResCb(
 	externalCb func(*abci.ResponseCheckTx),
 ) func(res *abci.Response) {
 	return func(res *abci.Response) {
-		if !mem.recheck.done() {
-			panic(log.NewLazySprintf("rechecking has not finished; cannot check new tx %v",
-				types.Tx(tx).Hash()))
+		if mem.recheckCursor != nil {
+			// this should never happen
+			panic("recheck cursor is not nil in reqResCb")
 		}
 
 		mem.resCbFirstTime(tx, txInfo, res)
@@ -373,12 +354,15 @@ func (mem *CListMempool) RemoveTxByKey(txKey types.TxKey) error {
 		mem.txsBytes.Add(int64(-len(tx)))
 		return nil
 	}
-	return ErrTxNotFound
+	return errors.New("transaction not found in mempool")
 }
 
 func (mem *CListMempool) isFull(txSize int) error {
-	memSize := mem.Size()
-	txsBytes := mem.SizeBytes()
+	var (
+		memSize  = mem.Size()
+		txsBytes = mem.SizeBytes()
+	)
+
 	if memSize >= mem.config.Size || int64(txSize)+txsBytes > mem.config.MaxTxsBytes {
 		return ErrMempoolIsFull{
 			NumTxs:      memSize,
@@ -386,10 +370,6 @@ func (mem *CListMempool) isFull(txSize int) error {
 			TxsBytes:    txsBytes,
 			MaxTxsBytes: mem.config.MaxTxsBytes,
 		}
-	}
-
-	if mem.recheck.consideredFull() {
-		return ErrRecheckFull
 	}
 
 	return nil
@@ -416,9 +396,7 @@ func (mem *CListMempool) resCbFirstTime(
 			if err := mem.isFull(len(tx)); err != nil {
 				// remove from cache (mempool might have a space later)
 				mem.cache.Remove(tx)
-				// use debug level to avoid spamming logs when traffic is high
-				mem.logger.Debug(err.Error())
-				mem.metrics.RejectedTxs.Add(1)
+				mem.logger.Error(err.Error())
 				return
 			}
 
@@ -433,7 +411,6 @@ func (mem *CListMempool) resCbFirstTime(
 					"height", mem.height.Load(),
 					"total", mem.Size(),
 				)
-				mem.metrics.RejectedTxs.Add(1)
 				return
 			}
 
@@ -442,6 +419,7 @@ func (mem *CListMempool) resCbFirstTime(
 				gasWanted: r.CheckTx.GasWanted,
 				tx:        tx,
 			}
+			memTx.timestamp.Store(mem.timestamp)
 			memTx.addSender(txInfo.SenderID)
 			mem.addTx(memTx)
 			mem.logger.Debug(
@@ -451,6 +429,18 @@ func (mem *CListMempool) resCbFirstTime(
 				"height", mem.height.Load(),
 				"total", mem.Size(),
 			)
+
+			// If this transaction is a short term `PlaceOrder` or `CancelOrder` transaction,
+			// don't call `notifyTxsAvailable()`. The `notifyTxsAvailable()` function
+			// uses a channel in the mempool called `txsAvailable` to signal to the
+			// consensus algorithm that transactions are available to be included in
+			// the next proposal. If no transactions are available for inclusion in
+			// the next proposal, the consensus algorithm will wait for `create_empty_blocks_interval`
+			// before proposing an empty block instead.
+			if IsShortTermClobOrderTransaction(memTx.tx, mem.logger) {
+				return
+			}
+
 			mem.notifyTxsAvailable()
 		} else {
 			// ignore bad transaction
@@ -478,28 +468,72 @@ func (mem *CListMempool) resCbFirstTime(
 //
 // The case where the app checks the tx for the first time is handled by the
 // resCbFirstTime callback.
-func (mem *CListMempool) resCbRecheck(tx types.Tx, res *abci.ResponseCheckTx) {
-	// Check whether tx is still in the list of transactions that can be rechecked.
-	if !mem.recheck.findNextEntryMatching(&tx) {
-		// Reached the end of the list and didn't find a matching tx; rechecking has finished.
-		return
-	}
+func (mem *CListMempool) resCbRecheck(req *abci.Request, res *abci.Response) {
+	switch r := res.Value.(type) {
+	case *abci.Response_CheckTx:
+		tx := req.GetCheckTx().Tx
+		memTx := mem.recheckCursor.Value.(*mempoolTx)
 
-	var postCheckErr error
-	if mem.postCheck != nil {
-		postCheckErr = mem.postCheck(tx, res)
-	}
+		// Search through the remaining list of tx to recheck for a transaction that matches
+		// the one we received from the ABCI application.
+		for {
+			if bytes.Equal(tx, memTx.tx) {
+				// We've found a tx in the recheck list that matches the tx that we
+				// received from the ABCI application.
+				// Break, and use this transaction for further checks.
+				break
+			}
 
-	if (res.Code != abci.CodeTypeOK) || postCheckErr != nil {
-		// Tx became invalidated due to newly committed block.
-		mem.logger.Debug("tx is no longer valid", "tx", tx.Hash(), "res", res, "postCheckErr", postCheckErr)
-		if err := mem.RemoveTxByKey(tx.Key()); err != nil {
-			mem.logger.Debug("Transaction could not be removed from mempool", "err", err)
+			mem.logger.Error(
+				"re-CheckTx transaction mismatch",
+				"got", types.Tx(tx),
+				"expected", memTx.tx,
+			)
+
+			if mem.recheckCursor == mem.recheckEnd {
+				// we reached the end of the recheckTx list without finding a tx
+				// matching the one we received from the ABCI application.
+				// Return without processing any tx.
+				mem.recheckCursor = nil
+				return
+			}
+
+			mem.recheckCursor = mem.recheckCursor.Next()
+			memTx = mem.recheckCursor.Value.(*mempoolTx)
 		}
-		if !mem.config.KeepInvalidTxsInCache {
-			mem.cache.Remove(tx)
-			mem.metrics.EvictedTxs.Add(1)
+
+		var postCheckErr error
+		if mem.postCheck != nil {
+			postCheckErr = mem.postCheck(tx, r.CheckTx)
 		}
+
+		if (r.CheckTx.Code != abci.CodeTypeOK) || postCheckErr != nil {
+			// Tx became invalidated due to newly committed block.
+			mem.logger.Debug("tx is no longer valid", "tx", types.Tx(tx).Hash(), "res", r, "err", postCheckErr)
+			if err := mem.RemoveTxByKey(memTx.tx.Key()); err != nil {
+				mem.logger.Debug("Transaction could not be removed from mempool", "err", err)
+			}
+			// We remove the invalid tx from the cache because it might be good later
+			if !mem.config.KeepInvalidTxsInCache {
+				mem.cache.Remove(tx)
+			}
+		}
+		if mem.recheckCursor == mem.recheckEnd {
+			mem.recheckCursor = nil
+		} else {
+			mem.recheckCursor = mem.recheckCursor.Next()
+		}
+		if mem.recheckCursor == nil {
+			// Done!
+			mem.logger.Debug("done rechecking txs")
+
+			// incase the recheck removed all txs
+			if mem.Size() > 0 {
+				mem.notifyTxsAvailable()
+			}
+		}
+	default:
+		// ignore other messages
 	}
 }
 
@@ -538,6 +572,13 @@ func (mem *CListMempool) ReapMaxBytesMaxGas(maxBytes, maxGas int64) types.Txs {
 	for e := mem.txs.Front(); e != nil; e = e.Next() {
 		memTx := e.Value.(*mempoolTx)
 
+		// If this transaction is Cosmos transaction containing a
+		// short term `PlaceOrder` or `CancelOrder` message,
+		// don't include it in the next proposed block.
+		if IsShortTermClobOrderTransaction(memTx.tx, mem.logger) {
+			continue
+		}
+
 		txs = append(txs, memTx.tx)
 
 		dataSize := types.ComputeProtoSizeForTxs([]types.Tx{memTx.tx})
@@ -572,7 +613,7 @@ func (mem *CListMempool) ReapMaxTxs(max int) types.Txs {
 	}
 
 	txs := make([]types.Tx, 0, cmtmath.MinInt(mem.txs.Len(), max))
-	for e := mem.txs.Front(); e != nil && len(txs) < max; e = e.Next() {
+	for e := mem.txs.Front(); e != nil && len(txs) <= max; e = e.Next() {
 		memTx := e.Value.(*mempoolTx)
 		txs = append(txs, memTx.tx)
 	}
@@ -582,16 +623,16 @@ func (mem *CListMempool) ReapMaxTxs(max int) types.Txs {
 // Lock() must be help by the caller during execution.
 func (mem *CListMempool) Update(
 	height int64,
+	timestamp time.Time,
 	txs types.Txs,
 	txResults []*abci.ExecTxResult,
 	preCheck PreCheckFunc,
 	postCheck PostCheckFunc,
 ) error {
-	mem.logger.Debug("Update", "height", height, "len(txs)", len(txs))
-
 	// Set height
 	mem.height.Store(height)
 	mem.notifiedTxsAvailable.Store(false)
+	mem.timestamp = &timestamp
 
 	if preCheck != nil {
 		mem.preCheck = preCheck
@@ -626,14 +667,20 @@ func (mem *CListMempool) Update(
 		}
 	}
 
-	// Recheck txs left in the mempool to remove them if they became invalid in the new state.
-	if mem.config.Recheck {
-		mem.recheckTxs()
-	}
+	mem.purgeExpiredTxs(height, timestamp)
 
-	// Notify if there are still txs left in the mempool.
+	// Either recheck non-committed txs to see if they became invalid
+	// or just notify there're some txs left.
 	if mem.Size() > 0 {
-		mem.notifyTxsAvailable()
+		if mem.config.Recheck {
+			mem.logger.Debug("recheck txs", "numtxs", mem.Size(), "height", height)
+			mem.recheckTxs()
+			// At this point, mem.txs are being rechecked.
+			// mem.recheckCursor re-scans mem.txs and possibly removes some txs.
+			// Before mem.Reap(), we should wait for mem.recheckCursor to be nil.
+		} else {
+			mem.notifyTxsAvailable()
+		}
 	}
 
 	// Update metrics
@@ -643,171 +690,71 @@ func (mem *CListMempool) Update(
 	return nil
 }
 
-// recheckTxs sends all transactions in the mempool to the app for re-validation. When the function
-// returns, all recheck responses from the app have been processed.
-func (mem *CListMempool) recheckTxs() {
-	mem.logger.Debug("recheck txs", "height", mem.height.Load(), "num-txs", mem.Size())
-
-	if mem.Size() <= 0 {
-		return
+// purgeExpiredTxs removes all transactions from the mempool that have exceeded
+// their respective height or time-based limits as of the given blockHeight.
+// Transactions removed by this operation are not removed from the cache.
+//
+// Lock() must be help by the caller during execution.
+func (mem *CListMempool) purgeExpiredTxs(blockHeight int64, blockTime time.Time) {
+	if mem.config.TTLNumBlocks == 0 && mem.config.TTLDuration == 0 {
+		return // nothing to do
 	}
 
-	mem.recheck.init(mem.txs.Front(), mem.txs.Back())
-
-	// NOTE: globalCb may be called concurrently, but CheckTx cannot be executed concurrently
-	// because this function has the lock (via Update and Lock).
 	for e := mem.txs.Front(); e != nil; e = e.Next() {
-		tx := e.Value.(*mempoolTx).tx
-		mem.recheck.numPendingTxs.Add(1)
+		memTx := e.Value.(*mempoolTx)
+		// If this transaction is Cosmos transaction containing a `PlaceOrder` or `CancelOrder` message,
+		// remove it from the mempool instead of rechecking.
+		if mem.config.TTLNumBlocks > 0 && (blockHeight-memTx.Height()) > mem.config.TTLNumBlocks {
+			if err := mem.RemoveTxByKey(memTx.tx.Key()); err != nil {
+				mem.logger.Debug("Block TTL: Transaction could not be removed from mempool", "err", err)
+			} else {
+				mem.metrics.PurgedNumBlocksTxs.Add(1)
+			}
+		} else if mem.config.TTLDuration > 0 && blockTime.Sub(memTx.Timestamp()) > mem.config.TTLDuration {
+			if err := mem.RemoveTxByKey(memTx.tx.Key()); err != nil {
+				mem.logger.Debug("Duration TTL: Transaction could not be removed from mempool", "err", err)
+			} else {
+				mem.metrics.PurgedDurationTxs.Add(1)
+			}
+		}
+	}
+}
 
-		// Send a CheckTx request to the app. If we're using a sync client, the resCbRecheck
-		// callback will be called right after receiving the response.
+func (mem *CListMempool) recheckTxs() {
+	if mem.Size() == 0 {
+		panic("recheckTxs is called, but the mempool is empty")
+	}
+
+	for e := mem.txs.Front(); e != nil; e = e.Next() {
+		memTx := e.Value.(*mempoolTx)
+		// If this transaction is Cosmos transaction containing a
+		// short term `PlaceOrder` or `CancelOrder` message,
+		// remove it from the mempool instead of rechecking.
+		if IsShortTermClobOrderTransaction(memTx.tx, mem.logger) {
+			if err := mem.RemoveTxByKey(memTx.tx.Key()); err != nil {
+				mem.logger.Debug("Recheck failed to remove short term CLOB transaction from mempool", "err", err)
+			}
+		}
+	}
+
+	mem.recheckCursor = mem.txs.Front()
+	mem.recheckEnd = mem.txs.Back()
+
+	// Push txs to proxyAppConn
+	// NOTE: globalCb may be called concurrently.
+	for e := mem.txs.Front(); e != nil; e = e.Next() {
+		memTx := e.Value.(*mempoolTx)
 		_, err := mem.proxyAppConn.CheckTxAsync(context.TODO(), &abci.RequestCheckTx{
-			Tx:   tx,
+			Tx:   memTx.tx,
 			Type: abci.CheckTxType_Recheck,
 		})
 		if err != nil {
-			panic(fmt.Errorf("(re-)CheckTx request for tx %s failed: %w", log.NewLazySprintf("%v", tx.Hash()), err))
+			mem.logger.Error("recheckTx", err, "err")
+			return
 		}
 	}
 
-	// Flush any pending asynchronous recheck requests to process.
-	mem.proxyAppConn.Flush(context.TODO())
-
-	// Give some time to finish processing the responses; then finish the rechecking process, even
-	// if not all txs were rechecked.
-	select {
-	case <-time.After(mem.config.RecheckTimeout):
-		mem.recheck.setDone()
-		mem.logger.Error("timed out waiting for recheck responses")
-	case <-mem.recheck.doneRechecking():
-	}
-
-	if n := mem.recheck.numPendingTxs.Load(); n > 0 {
-		mem.logger.Error("not all txs were rechecked", "not-rechecked", n)
-	}
-	mem.logger.Debug("done rechecking txs", "height", mem.height.Load(), "num-txs", mem.Size())
-}
-
-// The cursor and end pointers define a dynamic list of transactions that could be rechecked. The
-// recheckStateEnum represents the state of the mempool rechecking process.
-type recheckStateEnum int32
-
-// Valid transitions: idle→active (init), active→full (setRecheckFull),
-// active→idle (setDone), full→idle (setDone). full→active is intentionally
-// not a valid transition: once a block arrives during rechecking, the state
-// stays full until rechecking completes.
-const (
-	recheckStateIdle   recheckStateEnum = 0 // not rechecking
-	recheckStateActive recheckStateEnum = 1 // rechecking in progress
-	recheckStateFull   recheckStateEnum = 2 // rechecking was in progress when a new block arrived
-)
-
-// end pointer is fixed. When a recheck response for a transaction is received, cursor will point to
-// the entry in the mempool corresponding to that transaction, thus narrowing the list. Transactions
-// corresponding to entries between the old and current positions of cursor will be ignored for
-// rechecking. This is to guarantee that recheck responses are processed in the same sequential
-// order as they appear in the mempool.
-type recheck struct {
-	cursor        *clist.CElement // next expected recheck response
-	end           *clist.CElement // last entry in the mempool to recheck
-	doneCh        chan struct{}   // to signal that rechecking has finished successfully (for async app connections)
-	numPendingTxs atomic.Int32    // number of transactions still pending to recheck
-	state         atomic.Int32    // recheckStateEnum: idle, active, or full
-}
-
-func newRecheck() *recheck {
-	return &recheck{
-		doneCh: make(chan struct{}, 1),
-	}
-}
-
-func (rc *recheck) init(first, last *clist.CElement) {
-	if !rc.done() {
-		panic("Having more than one rechecking process at a time is not possible.")
-	}
-	rc.cursor = first
-	rc.end = last
-	rc.numPendingTxs.Store(0)
-	rc.state.Store(int32(recheckStateActive))
-}
-
-// done returns true when there is no recheck response to process.
-// Safe for concurrent use by multiple goroutines.
-func (rc *recheck) done() bool {
-	return recheckStateEnum(rc.state.Load()) == recheckStateIdle
-}
-
-// setDone registers that rechecking has finished.
-func (rc *recheck) setDone() {
-	rc.cursor = nil
-	rc.state.Store(int32(recheckStateIdle))
-}
-
-// setNextEntry sets cursor to the next entry in the list. If there is no next, cursor will be nil.
-func (rc *recheck) setNextEntry() {
-	rc.cursor = rc.cursor.Next()
-}
-
-// tryFinish will check if the cursor is at the end of the list and notify the channel that
-// rechecking has finished. It returns true iff it's done rechecking.
-func (rc *recheck) tryFinish() bool {
-	if rc.cursor == rc.end {
-		// Reached end of the list without finding a matching tx.
-		rc.setDone()
-	}
-	if rc.done() {
-		// Notify that recheck has finished.
-		select {
-		case rc.doneCh <- struct{}{}:
-		default:
-		}
-		return true
-	}
-	return false
-}
-
-// findNextEntryMatching searches for the next transaction matching the given transaction, which
-// corresponds to the recheck response to be processed next. Then it checks if it has reached the
-// end of the list, so it can finish rechecking.
-//
-// The goal is to guarantee that transactions are rechecked in the order in which they are in the
-// mempool. Transactions whose recheck response arrive late or don't arrive at all are skipped and
-// not rechecked.
-func (rc *recheck) findNextEntryMatching(tx *types.Tx) bool {
-	found := false
-	for ; !rc.done(); rc.setNextEntry() {
-		expectedTx := rc.cursor.Value.(*mempoolTx).tx
-		if bytes.Equal(*tx, expectedTx) {
-			// Found an entry in the list of txs to recheck that matches tx.
-			found = true
-			rc.numPendingTxs.Add(-1)
-			break
-		}
-	}
-
-	if !rc.tryFinish() {
-		// Not finished yet; set the cursor for processing the next recheck response.
-		rc.setNextEntry()
-	}
-	return found
-}
-
-// doneRechecking returns the channel used to signal that rechecking has finished.
-func (rc *recheck) doneRechecking() <-chan struct{} {
-	return rc.doneCh
-}
-
-// setRecheckFull atomically transitions active → full using CAS, so it is
-// safe to call from Lock() outside the write lock. If rechecking has already
-// finished (state is idle), the CAS fails and the state is left unchanged,
-// preventing a spurious full signal. Returns true iff the state changed.
-func (rc *recheck) setRecheckFull() bool {
-	return rc.state.CompareAndSwap(int32(recheckStateActive), int32(recheckStateFull))
-}
-
-// consideredFull returns true iff the mempool should be considered as full while rechecking is in
-// progress.
-func (rc *recheck) consideredFull() bool {
-	return recheckStateEnum(rc.state.Load()) == recheckStateFull
+	// In <v0.37 we would call FlushAsync at the end of recheckTx forcing the buffer to flush
+	// all pending messages to the app. There doesn't seem to be any need here as the buffer
+	// will get flushed regularly or when filled.
 }

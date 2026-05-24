@@ -267,16 +267,10 @@ func TestTransportMultiplexAcceptNonBlocking(t *testing.T) {
 	var (
 		fastNodePV   = ed25519.GenPrivKey()
 		fastNodeInfo = testNodeInfo(PubKeyToID(fastNodePV.PubKey()), "fastnode")
-		// Buffered to avoid goroutine leaks if the test exits early.
-		errc      = make(chan error, 2)
-		fastc     = make(chan struct{})
-		slowc     = make(chan struct{})
-		slowdonec = make(chan struct{})
-		// acceptedc is closed after Accept() returns so the slow peer proceeds
-		// with its broken handshake only after the fast peer has been accepted.
-		// This eliminates a race where the slow peer's auth error could arrive
-		// on mt.acceptc before the fast peer's result.
-		acceptedc = make(chan struct{})
+		errc         = make(chan error)
+		fastc        = make(chan struct{})
+		slowc        = make(chan struct{})
+		slowdonec    = make(chan struct{})
 	)
 
 	// Simulate slow Peer.
@@ -290,18 +284,19 @@ func TestTransportMultiplexAcceptNonBlocking(t *testing.T) {
 		}
 
 		close(slowc)
-		defer close(slowdonec)
+		defer func() {
+			close(slowdonec)
+		}()
 
 		// Make sure we switch to fast peer goroutine.
 		runtime.Gosched()
 
-		// Wait until the fast peer has been accepted before starting the
-		// broken handshake, guaranteeing Accept() returns the fast peer.
 		select {
-		case <-acceptedc:
+		case <-fastc:
+			// Fast peer connected.
 		case <-time.After(200 * time.Millisecond):
-			errc <- fmt.Errorf("accept timed out")
-			return
+			// We error if the fast peer didn't succeed.
+			errc <- fmt.Errorf("fast peer timed out")
 		}
 
 		sc, err := upgradeSecretConn(c, 200*time.Millisecond, ed25519.GenPrivKey())
@@ -324,43 +319,34 @@ func TestTransportMultiplexAcceptNonBlocking(t *testing.T) {
 	go func() {
 		<-slowc
 
-		dialer := newMultiplexTransport(
-			fastNodeInfo,
-			NodeKey{
-				PrivKey: fastNodePV,
-			},
+		var (
+			dialer = newMultiplexTransport(
+				fastNodeInfo,
+				NodeKey{
+					PrivKey: fastNodePV,
+				},
+			)
 		)
 		addr := NewNetAddress(mt.nodeKey.ID(), mt.listener.Addr())
 
 		_, err := dialer.Dial(*addr, peerConfig{})
 		if err != nil {
 			errc <- err
-		} else {
-			close(fastc)
+			return
 		}
+
+		close(fastc)
 		<-slowdonec
 		close(errc)
 	}()
 
-	// Wait for the fast peer to finish dialing before calling Accept, so that
-	// the fast peer's result is the only one queued on mt.acceptc at that point.
-	select {
-	case err := <-errc:
-		t.Fatalf("connection failed before accept: %v", err)
-	case <-fastc:
+	if err := <-errc; err != nil {
+		t.Logf("connection failed: %v", err)
 	}
 
 	p, err := mt.Accept(peerConfig{})
-	close(acceptedc) // let the slow peer proceed with its broken handshake
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	// Drain errors from the slow peer; errc is closed by the fast peer goroutine
-	// after slowdonec confirms the slow peer has finished, so ranging here waits
-	// for both goroutines to exit.
-	for err := range errc {
-		t.Logf("slow peer connection error (expected): %v", err)
 	}
 
 	if have, want := p.NodeInfo(), fastNodeInfo; !reflect.DeepEqual(have, want) {
@@ -409,7 +395,7 @@ func TestTransportMultiplexValidateNodeInfo(t *testing.T) {
 	}
 }
 
-func TestTransportMultiplexRejectMismatchID(t *testing.T) {
+func TestTransportMultiplexRejectMissmatchID(t *testing.T) {
 	mt := testSetupMultiplexTransport(t)
 
 	errc := make(chan error)
@@ -602,9 +588,10 @@ func TestTransportHandshake(t *testing.T) {
 			}
 		}(c)
 		go func(c net.Conn) {
-
-			// ni   DefaultNodeInfo
-			var pbni tmp2p.DefaultNodeInfo
+			var (
+				// ni   DefaultNodeInfo
+				pbni tmp2p.DefaultNodeInfo
+			)
 
 			protoReader := protoio.NewDelimitedReader(c, MaxNodeInfoSize())
 			_, err := protoReader.ReadMsg(&pbni)

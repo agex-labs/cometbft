@@ -98,6 +98,10 @@ func DefaultMetricsProvider(config *cfg.InstrumentationConfig) MetricsProvider {
 	}
 }
 
+type blockSyncReactor interface {
+	SwitchToBlockSync(sm.State) error
+}
+
 //------------------------------------------------------------------------------
 
 func initDBs(config *cfg.Config, dbProvider cfg.DBProvider) (blockStore *store.BlockStore, stateDB dbm.DB, err error) {
@@ -145,20 +149,16 @@ func createAndStartIndexerService(
 		txIndexer    txindex.TxIndexer
 		blockIndexer indexer.BlockIndexer
 	)
-
-	txIndexer, blockIndexer, allIndexersDisabled, err := block.IndexerFromConfigWithDisabledIndexers(config, dbProvider, chainID)
+	txIndexer, blockIndexer, err := block.IndexerFromConfig(config, dbProvider, chainID)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	if allIndexersDisabled {
-		return nil, txIndexer, blockIndexer, nil
 	}
 
 	txIndexer.SetLogger(logger.With("module", "txindex"))
 	blockIndexer.SetLogger(logger.With("module", "txindex"))
-
 	indexerService := txindex.NewIndexerService(txIndexer, blockIndexer, eventBus, false)
 	indexerService.SetLogger(logger.With("module", "txindex"))
+
 	if err := indexerService.Start(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -212,12 +212,12 @@ func logNodeStartupInfo(state sm.State, pubKey crypto.PubKey, logger, consensusL
 	}
 }
 
-func onlyValidatorIsUs(state sm.State, localAddr crypto.Address) bool {
+func onlyValidatorIsUs(state sm.State, pubKey crypto.PubKey) bool {
 	if state.Validators.Size() > 1 {
 		return false
 	}
-	valAddr, _ := state.Validators.GetByIndex(0)
-	return bytes.Equal(localAddr, valAddr)
+	addr, _ := state.Validators.GetByIndex(0)
+	return bytes.Equal(pubKey.Address(), addr)
 }
 
 // createMempoolAndMempoolReactor creates a mempool and a mempool reactor based on the config.
@@ -225,15 +225,13 @@ func createMempoolAndMempoolReactor(
 	config *cfg.Config,
 	proxyApp proxy.AppConns,
 	state sm.State,
-	waitForSync bool,
 	memplMetrics *mempl.Metrics,
 	logger log.Logger,
-) (mempl.Mempool, waitSyncReactor) {
-	logger = logger.With("module", "mempool")
-
+) (mempl.Mempool, p2p.Reactor) {
 	switch config.Mempool.Type {
 	// allow empty string for backward compatibility
 	case cfg.MempoolTypeFlood, "":
+		logger = logger.With("module", "mempool")
 		mp := mempl.NewCListMempool(
 			config.Mempool,
 			proxyApp.Mempool(),
@@ -246,7 +244,6 @@ func createMempoolAndMempoolReactor(
 		reactor := mempl.NewReactor(
 			config.Mempool,
 			mp,
-			waitForSync,
 		)
 		if config.Consensus.WaitForTxs() {
 			mp.EnableTxsAvailable()
@@ -258,17 +255,6 @@ func createMempoolAndMempoolReactor(
 		// Strictly speaking, there's no need to have a `mempl.NopMempoolReactor`, but
 		// adding it leads to a cleaner code.
 		return &mempl.NopMempool{}, mempl.NewNopMempoolReactor()
-	case cfg.MempoolTypeApp:
-		mp := mempl.NewAppMempool(
-			config.Mempool,
-			proxyApp.Mempool(),
-			mempl.WithAMLogger(logger),
-			mempl.WithAMMetrics(memplMetrics),
-		)
-		reactor := mempl.NewAppReactor(config.Mempool, mp, waitForSync)
-		reactor.SetLogger(logger)
-
-		return mp, reactor
 	default:
 		panic(fmt.Sprintf("unknown mempool type: %q", config.Mempool.Type))
 	}
@@ -291,40 +277,29 @@ func createEvidenceReactor(config *cfg.Config, dbProvider cfg.DBProvider,
 	return evidenceReactor, evidencePool, nil
 }
 
-func createBlocksyncReactor(
-	enabled bool,
-	config *cfg.Config,
+func createBlocksyncReactor(config *cfg.Config,
 	state sm.State,
 	blockExec *sm.BlockExecutor,
 	blockStore *store.BlockStore,
-	localAddr crypto.Address,
-	offlineStateSyncHeight int64,
+	blockSync bool,
 	logger log.Logger,
 	metrics *blocksync.Metrics,
-) (p2p.Reactor, error) {
-	version := config.BlockSync.Version
-	if version != "v0" {
-		return nil, fmt.Errorf("invalid blocksync version %q. v1, v2 are deprecated. Use v0", version)
+	offlineStateSyncHeight int64,
+) (bcReactor p2p.Reactor, err error) {
+	switch config.BlockSync.Version {
+	case "v0":
+		bcReactor = blocksync.NewReactor(state.Copy(), blockExec, blockStore, blockSync, metrics, offlineStateSyncHeight)
+	case "v1", "v2":
+		return nil, fmt.Errorf("block sync version %s has been deprecated. Please use v0", config.BlockSync.Version)
+	default:
+		return nil, fmt.Errorf("unknown block sync version %s", config.BlockSync.Version)
 	}
 
-	bcReactor := blocksync.NewReactor(
-		enabled,
-		config.BlockSync.AdaptiveSync,
-		state.Copy(),
-		blockExec,
-		blockStore,
-		localAddr,
-		offlineStateSyncHeight,
-		metrics,
-	)
-
 	bcReactor.SetLogger(logger.With("module", "blocksync"))
-
 	return bcReactor, nil
 }
 
-func createConsensusReactor(
-	config *cfg.Config,
+func createConsensusReactor(config *cfg.Config,
 	state sm.State,
 	blockExec *sm.BlockExecutor,
 	blockStore sm.BlockStore,
@@ -332,9 +307,9 @@ func createConsensusReactor(
 	evidencePool *evidence.Pool,
 	privValidator types.PrivValidator,
 	csMetrics *cs.Metrics,
-	waitForSync bool,
+	waitSync bool,
 	eventBus *types.EventBus,
-	logger log.Logger,
+	consensusLogger log.Logger,
 	offlineStateSyncHeight int64,
 ) (*cs.Reactor, *cs.State) {
 	consensusState := cs.NewState(
@@ -347,54 +322,19 @@ func createConsensusReactor(
 		cs.StateMetrics(csMetrics),
 		cs.OfflineStateSyncHeight(offlineStateSyncHeight),
 	)
-	consensusState.SetLogger(logger)
+	consensusState.SetLogger(consensusLogger)
 	if privValidator != nil {
 		consensusState.SetPrivValidator(privValidator)
 	}
-
-	consensusReactor := cs.NewReactor(consensusState, waitForSync, cs.ReactorMetrics(csMetrics))
-	consensusReactor.SetLogger(logger)
+	consensusReactor := cs.NewReactor(consensusState, waitSync, cs.ReactorMetrics(csMetrics))
+	consensusReactor.SetLogger(consensusLogger)
 	// services which will be publishing and/or subscribing for messages (events)
 	// consensusReactor will set it on consensusState and blockExecutor
 	consensusReactor.SetEventBus(eventBus)
-
 	return consensusReactor, consensusState
 }
 
-func createCometTransportWithSwitch(
-	config *cfg.Config,
-	nodeInfo p2p.NodeInfo,
-	nodeKey *p2p.NodeKey,
-	proxyApp proxy.AppConns,
-	mempoolReactor p2p.Reactor,
-	bcReactor p2p.Reactor,
-	stateSyncReactor *statesync.Reactor,
-	consensusReactor *cs.Reactor,
-	evidenceReactor *evidence.Reactor,
-	p2pMetrics *p2p.Metrics,
-	logger log.Logger,
-) (p2p.Transport, *p2p.Switch) {
-	transport, peerFilters := createCometTransport(config, nodeInfo, nodeKey, proxyApp)
-
-	sw := createCometSwitch(
-		config,
-		transport,
-		p2pMetrics,
-		peerFilters,
-		mempoolReactor,
-		bcReactor,
-		stateSyncReactor,
-		consensusReactor,
-		evidenceReactor,
-		nodeInfo,
-		nodeKey,
-		logger,
-	)
-
-	return transport, sw
-}
-
-func createCometTransport(
+func createTransport(
 	config *cfg.Config,
 	nodeInfo p2p.NodeInfo,
 	nodeKey *p2p.NodeKey,
@@ -463,8 +403,7 @@ func createCometTransport(
 	return transport, peerFilters
 }
 
-func createCometSwitch(
-	config *cfg.Config,
+func createSwitch(config *cfg.Config,
 	transport p2p.Transport,
 	p2pMetrics *p2p.Metrics,
 	peerFilters []p2p.PeerFilterFunc,
@@ -499,11 +438,8 @@ func createCometSwitch(
 	return sw
 }
 
-func createAddrBookAndSetOnSwitch(
-	config *cfg.Config,
-	sw *p2p.Switch,
-	p2pLogger log.Logger,
-	nodeKey *p2p.NodeKey,
+func createAddrBookAndSetOnSwitch(config *cfg.Config, sw *p2p.Switch,
+	p2pLogger log.Logger, nodeKey *p2p.NodeKey,
 ) (pex.AddrBook, error) {
 	addrBook := pex.NewAddrBook(config.P2P.AddrBookFile(), config.P2P.AddrBookStrict)
 	addrBook.SetLogger(p2pLogger.With("book", config.P2P.AddrBookFile()))
@@ -529,125 +465,79 @@ func createAddrBookAndSetOnSwitch(
 	return addrBook, nil
 }
 
-func createPEXReactorAndAddToSwitch(
-	addrBook pex.AddrBook,
-	config *cfg.Config,
-	sw p2p.Switcher,
-	logger log.Logger,
+func createPEXReactorAndAddToSwitch(addrBook pex.AddrBook, config *cfg.Config,
+	sw *p2p.Switch, logger log.Logger,
 ) *pex.Reactor {
-	cfg := &pex.ReactorConfig{
-		Seeds:    splitAndTrimEmpty(config.P2P.Seeds, ",", " "),
-		SeedMode: config.P2P.SeedMode,
-		// See consensus/reactor.go: blocksToContributeToBecomeGoodPeer 10000
-		// blocks assuming 10s blocks ~ 28 hours.
-		// TODO (melekes): make it dynamic based on the actual block latencies
-		// from the live network.
-		// https://github.com/tendermint/tendermint/issues/3523
-		SeedDisconnectWaitPeriod:     28 * time.Hour,
-		PersistentPeersMaxDialPeriod: config.P2P.PersistentPeersMaxDialPeriod,
-	}
-
 	// TODO persistent peers ? so we can have their DNS addrs saved
-	pexReactor := pex.NewReactor(addrBook, cfg)
+	pexReactor := pex.NewReactor(addrBook,
+		&pex.ReactorConfig{
+			Seeds:    splitAndTrimEmpty(config.P2P.Seeds, ",", " "),
+			SeedMode: config.P2P.SeedMode,
+			// See consensus/reactor.go: blocksToContributeToBecomeGoodPeer 10000
+			// blocks assuming 10s blocks ~ 28 hours.
+			// TODO (melekes): make it dynamic based on the actual block latencies
+			// from the live network.
+			// https://github.com/tendermint/tendermint/issues/3523
+			SeedDisconnectWaitPeriod:     28 * time.Hour,
+			PersistentPeersMaxDialPeriod: config.P2P.PersistentPeersMaxDialPeriod,
+		})
 	pexReactor.SetLogger(logger.With("module", "pex"))
-
 	sw.AddReactor("PEX", pexReactor)
-
 	return pexReactor
 }
 
 // startStateSync starts an asynchronous state sync process, then switches to block sync mode.
-func (n *Node) performStateSync() error {
-	type blocksyncEnabler interface {
-		Enable(sm.State) error
-	}
+func startStateSync(
+	ssR *statesync.Reactor,
+	bcR blockSyncReactor,
+	stateProvider statesync.StateProvider,
+	config *cfg.StateSyncConfig,
+	stateStore sm.Store,
+	blockStore *store.BlockStore,
+	state sm.State,
+) error {
+	ssR.Logger.Info("Starting state sync")
 
-	type mempoolEnabler interface {
-		EnableInOutTxs()
-	}
-
-	var (
-		state  = n.stateSyncGenesis
-		config = n.config.StateSync
-		logger = n.stateSyncReactor.Logger
-
-		mempoolReactor   mempoolEnabler
-		blockSyncReactor blocksyncEnabler
-	)
-
-	logger.Info("Starting state sync")
-
-	// validate all reactors
-	blockSyncReactor, ok := n.bcReactor.(blocksyncEnabler)
-	if !ok {
-		return fmt.Errorf("invalid block sync reactor")
-	}
-
-	if n.mempoolReactor != nil {
-		mempoolReactor, ok = n.mempoolReactor.(mempoolEnabler)
-		if !ok {
-			return fmt.Errorf("invalid mempool reactor")
-		}
-	}
-
-	if n.stateSyncProvider == nil {
+	if stateProvider == nil {
+		var err error
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-
-		var err error
-		n.stateSyncProvider, err = statesync.NewLightClientStateProvider(
+		stateProvider, err = statesync.NewLightClientStateProvider(
 			ctx,
-			state.ChainID,
-			state.Version,
-			state.InitialHeight,
-			config.RPCServers,
-			light.TrustOptions{
+			state.ChainID, state.Version, state.InitialHeight,
+			config.RPCServers, light.TrustOptions{
 				Period: config.TrustPeriod,
 				Height: config.TrustHeight,
 				Hash:   config.TrustHashBytes(),
-			},
-			logger.With("module", "light"),
-		)
-
+			}, ssR.Logger.With("module", "light"))
 		if err != nil {
 			return fmt.Errorf("failed to set up light client state provider: %w", err)
 		}
 	}
 
 	go func() {
-		state, commit, err := n.stateSyncReactor.Sync(n.stateSyncProvider, config.DiscoveryTime)
+		state, commit, err := ssR.Sync(stateProvider, config.DiscoveryTime)
 		if err != nil {
-			logger.Error("State sync failed", "err", err)
+			ssR.Logger.Error("State sync failed", "err", err)
+			return
+		}
+		err = stateStore.Bootstrap(state)
+		if err != nil {
+			ssR.Logger.Error("Failed to bootstrap node with new state", "err", err)
+			return
+		}
+		err = blockStore.SaveSeenCommit(state.LastBlockHeight, commit)
+		if err != nil {
+			ssR.Logger.Error("Failed to store last seen commit", "err", err)
 			return
 		}
 
-		err = n.stateStore.Bootstrap(state)
+		err = bcR.SwitchToBlockSync(state)
 		if err != nil {
-			logger.Error("Failed to bootstrap node with new state", "err", err)
-			return
-		}
-
-		err = n.blockStore.SaveSeenCommit(state.LastBlockHeight, commit)
-		if err != nil {
-			logger.Error("Failed to store last seen commit", "err", err)
-			return
-		}
-
-		// Adaptive sync ingests blocks through consensus internals, so consensus
-		// must be switched out of wait-sync mode before blocksync is enabled.
-		if n.config.BlockSync.AdaptiveSync {
-			n.consensusReactor.SwitchToConsensus(state, true)
-			if mempoolReactor != nil {
-				mempoolReactor.EnableInOutTxs()
-			}
-		}
-
-		if err := blockSyncReactor.Enable(state); err != nil {
-			logger.Error("Failed to switch to block sync", "err", err)
+			ssR.Logger.Error("Failed to switch to block sync", "err", err)
 			return
 		}
 	}()
-
 	return nil
 }
 

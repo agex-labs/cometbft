@@ -40,8 +40,8 @@ type Peer interface {
 	Send(Envelope) bool
 	TrySend(Envelope) bool
 
-	Set(string, any)
-	Get(string) any
+	Set(string, interface{})
+	Get(string) interface{}
 
 	SetRemovalFailed()
 	GetRemovalFailed() bool
@@ -66,6 +66,7 @@ func newPeerConn(
 	conn net.Conn,
 	socketAddr *NetAddress,
 ) peerConn {
+
 	return peerConn{
 		outbound:   outbound,
 		persistent: persistent,
@@ -120,8 +121,9 @@ type peer struct {
 	// User data
 	Data *cmap.CMap
 
-	metrics *Metrics
-	mlc     *metricsLabelCache
+	metrics       *Metrics
+	metricsTicker *time.Ticker
+	mlc           *metricsLabelCache
 
 	// When removal of a peer fails, we set this flag
 	removalAttemptFailed bool
@@ -136,17 +138,18 @@ func newPeer(
 	reactorsByCh map[byte]Reactor,
 	msgTypeByChID map[byte]proto.Message,
 	chDescs []*cmtconn.ChannelDescriptor,
-	onPeerError func(Peer, any),
+	onPeerError func(Peer, interface{}),
 	mlc *metricsLabelCache,
 	options ...PeerOption,
 ) *peer {
 	p := &peer{
-		peerConn: pc,
-		nodeInfo: nodeInfo,
-		channels: nodeInfo.(DefaultNodeInfo).Channels,
-		Data:     cmap.NewCMap(),
-		metrics:  NopMetrics(),
-		mlc:      mlc,
+		peerConn:      pc,
+		nodeInfo:      nodeInfo,
+		channels:      nodeInfo.(DefaultNodeInfo).Channels,
+		Data:          cmap.NewCMap(),
+		metricsTicker: time.NewTicker(metricsTickerDuration),
+		metrics:       NopMetrics(),
+		mlc:           mlc,
 	}
 
 	p.mconn = createMConnection(
@@ -200,14 +203,17 @@ func (p *peer) OnStart() error {
 
 // FlushStop mimics OnStop but additionally ensures that all successful
 // .Send() calls will get flushed before closing the connection.
-//
 // NOTE: it is not safe to call this method more than once.
 func (p *peer) FlushStop() {
+	p.metricsTicker.Stop()
+	p.BaseService.OnStop()
 	p.mconn.FlushStop() // stop everything and close the conn
 }
 
 // OnStop implements BaseService.
 func (p *peer) OnStop() {
+	p.metricsTicker.Stop()
+	p.BaseService.OnStop()
 	if err := p.mconn.Stop(); err != nil { // stop everything and close the conn
 		p.Logger.Debug("Error while stopping peer", "err", err)
 	}
@@ -223,12 +229,12 @@ func (p *peer) ID() ID {
 
 // IsOutbound returns true if the connection is outbound, false otherwise.
 func (p *peer) IsOutbound() bool {
-	return p.outbound
+	return p.peerConn.outbound
 }
 
-// IsPersistent returns true if the peer is persistent, false otherwise.
+// IsPersistent returns true if the peer is persitent, false otherwise.
 func (p *peer) IsPersistent() bool {
-	return p.persistent
+	return p.peerConn.persistent
 }
 
 // NodeInfo returns a copy of the peer's NodeInfo.
@@ -241,7 +247,7 @@ func (p *peer) NodeInfo() NodeInfo {
 // For inbound peers, it's the address returned by the underlying connection
 // (not what's reported in the peer's NodeInfo).
 func (p *peer) SocketAddr() *NetAddress {
-	return p.socketAddr
+	return p.peerConn.socketAddr
 }
 
 // Status returns the peer's ConnectionStatus.
@@ -251,16 +257,12 @@ func (p *peer) Status() cmtconn.ConnectionStatus {
 
 // Send msg bytes to the channel identified by chID byte. Returns false if the
 // send queue is full after timeout, specified by MConnection.
-//
-// thread safe.
 func (p *peer) Send(e Envelope) bool {
 	return p.send(e.ChannelID, e.Message, p.mconn.Send)
 }
 
 // TrySend msg bytes to the channel identified by chID byte. Immediately returns
 // false if the send queue is full.
-//
-// thread safe.
 func (p *peer) TrySend(e Envelope) bool {
 	return p.send(e.ChannelID, e.Message, p.mconn.TrySend)
 }
@@ -293,16 +295,12 @@ func (p *peer) send(chID byte, msg proto.Message, sendFunc func(byte, []byte) bo
 }
 
 // Get the data for a given key.
-//
-// thread safe.
-func (p *peer) Get(key string) any {
+func (p *peer) Get(key string) interface{} {
 	return p.Data.Get(key)
 }
 
 // Set sets the data for the given key.
-//
-// thread safe.
-func (p *peer) Set(key string, data any) {
+func (p *peer) Set(key string, data interface{}) {
 	p.Data.Set(key, data)
 }
 
@@ -314,12 +312,21 @@ func (p *peer) hasChannel(chID byte) bool {
 			return true
 		}
 	}
+	// NOTE: probably will want to remove this
+	// but could be helpful while the feature is new
+	p.Logger.Debug(
+		"Unknown channel for peer",
+		"channel",
+		chID,
+		"channels",
+		p.channels,
+	)
 	return false
 }
 
 // CloseConn closes original connection. Used for cleaning up in cases where the peer had not been started at all.
 func (p *peer) CloseConn() error {
-	return p.conn.Close()
+	return p.peerConn.conn.Close()
 }
 
 func (p *peer) SetRemovalFailed() {
@@ -341,7 +348,7 @@ func (pc *peerConn) CloseConn() {
 
 // RemoteAddr returns peer's remote network address.
 func (p *peer) RemoteAddr() net.Addr {
-	return p.conn.RemoteAddr()
+	return p.peerConn.conn.RemoteAddr()
 }
 
 // CanSend returns true if the send queue is not full, false otherwise.
@@ -361,19 +368,16 @@ func PeerMetrics(metrics *Metrics) PeerOption {
 }
 
 func (p *peer) metricsReporter() {
-	metricsTicker := time.NewTicker(metricsTickerDuration)
-	defer metricsTicker.Stop()
-
 	for {
 		select {
-		case <-metricsTicker.C:
+		case <-p.metricsTicker.C:
 			status := p.mconn.Status()
 			var sendQueueSize float64
 			for _, chStatus := range status.Channels {
 				sendQueueSize += float64(chStatus.SendQueueSize)
 			}
 
-			p.metrics.PeerSendQueueSize.With("peer_id", string(p.ID())).Set(sendQueueSize)
+			p.metrics.PeerPendingSendBytes.With("peer_id", string(p.ID())).Set(sendQueueSize)
 		case <-p.Quit():
 			return
 		}
@@ -389,24 +393,17 @@ func createMConnection(
 	reactorsByCh map[byte]Reactor,
 	msgTypeByChID map[byte]proto.Message,
 	chDescs []*cmtconn.ChannelDescriptor,
-	onPeerError func(Peer, any),
+	onPeerError func(Peer, interface{}),
 	config cmtconn.MConnConfig,
 ) *cmtconn.MConnection {
+
 	onReceive := func(chID byte, msgBytes []byte) {
 		reactor := reactorsByCh[chID]
 		if reactor == nil {
-			// Note that it's ok to panic here as it's caught in the conn._recover,
+			// Note that its ok to panic here as it's caught in the conn._recover,
 			// which does onPeerError.
 			panic(fmt.Sprintf("Unknown channel %X", chID))
 		}
-
-		// give reactors a chance to reject the raw bytes before unmarshalling
-		if f, ok := reactor.(MsgBytesFilter); ok {
-			if err := f.FilterMsgBytes(chID, p, msgBytes); err != nil {
-				panic(fmt.Errorf("rejected msg on chID %#x from %s: %w", chID, p.ID(), err))
-			}
-		}
-
 		mt := msgTypeByChID[chID]
 		msg := proto.Clone(mt)
 		err := proto.Unmarshal(msgBytes, msg)
@@ -432,7 +429,7 @@ func createMConnection(
 		})
 	}
 
-	onError := func(r any) {
+	onError := func(r interface{}) {
 		onPeerError(p, r)
 	}
 

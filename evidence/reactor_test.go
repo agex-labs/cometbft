@@ -55,7 +55,7 @@ func TestReactorBroadcastEvidence(t *testing.T) {
 
 	// set the peer height on each reactor
 	for _, r := range reactors {
-		for _, peer := range r.Switch.Peers().Copy() {
+		for _, peer := range r.Switch.Peers().List() {
 			ps := peerState{height}
 			peer.Set(types.PeerStateKey, ps)
 		}
@@ -86,14 +86,14 @@ func TestReactorSelectiveBroadcast(t *testing.T) {
 
 	// set the peer height on each reactor
 	for _, r := range reactors {
-		for _, peer := range r.Switch.Peers().Copy() {
+		for _, peer := range r.Switch.Peers().List() {
 			ps := peerState{height1}
 			peer.Set(types.PeerStateKey, ps)
 		}
 	}
 
 	// update the first reactor peer's height to be very small
-	peer := reactors[0].Switch.Peers().Copy()[0]
+	peer := reactors[0].Switch.Peers().List()[0]
 	ps := peerState{height2}
 	peer.Set(types.PeerStateKey, ps)
 
@@ -104,8 +104,8 @@ func TestReactorSelectiveBroadcast(t *testing.T) {
 	waitForEvidence(t, evList[:numEvidence/2-1], []*evidence.Pool{pools[1]})
 
 	// peers should still be connected
-	peers := reactors[1].Switch.Peers().Copy()
-	assert.Len(t, peers, 1)
+	peers := reactors[1].Switch.Peers().List()
+	assert.Equal(t, 1, len(peers))
 }
 
 // This tests aims to ensure that reactors don't send evidence that they have committed or that ar
@@ -126,30 +126,28 @@ func TestReactorsGossipNoCommittedEvidence(t *testing.T) {
 	require.NoError(t, err)
 	state.LastBlockHeight++
 
-	// Create reactors and pools without connecting peers yet so broadcast
-	// goroutines start only after the committed evidence is already removed.
-	reactors, pools := makeReactorsAndPools(config, []sm.Store{stateDB1, stateDB2})
+	// make reactors from statedb
+	reactors, pools := makeAndConnectReactorsAndPools(config, []sm.Store{stateDB1, stateDB2})
 
 	evList := sendEvidence(t, pools[0], val, 2)
 	pools[0].Update(state, evList)
 	require.EqualValues(t, uint32(0), pools[0].Size())
 
-	// Connect peers now; broadcast goroutines start on an empty pool.
-	switches := switchesFromReactors(reactors)
-	p2p.Connect2Switches(switches, 0, 1)
+	time.Sleep(100 * time.Millisecond)
 
-	peer := reactors[0].Switch.Peers().Copy()[0]
+	peer := reactors[0].Switch.Peers().List()[0]
 	ps := peerState{height - 2}
 	peer.Set(types.PeerStateKey, ps)
 
-	peer = reactors[1].Switch.Peers().Copy()[0]
+	peer = reactors[1].Switch.Peers().List()[0]
 	ps = peerState{height}
 	peer.Set(types.PeerStateKey, ps)
 
+	// wait to see that no evidence comes through
+	time.Sleep(300 * time.Millisecond)
+
 	// the second pool should not have received any evidence because it has already been committed
-	require.Never(t, func() bool {
-		return pools[1].Size() > 0
-	}, 300*time.Millisecond, 10*time.Millisecond, "second reactor should not have received evidence")
+	assert.Equal(t, uint32(0), pools[1].Size(), "second reactor should not have received evidence")
 
 	// the first reactor receives three more evidence
 	evList = make([]types.Evidence, 3)
@@ -162,37 +160,32 @@ func TestReactorsGossipNoCommittedEvidence(t *testing.T) {
 		evList[i] = ev
 	}
 
+	// wait to see that only one evidence is sent
+	time.Sleep(300 * time.Millisecond)
+
 	// the second pool should only have received the first evidence because it is behind
-	var peerEv []types.Evidence
-	require.Eventually(t, func() bool {
-		peerEv, _ = pools[1].PendingEvidence(10000)
-		return len(peerEv) == 1
-	}, 3*time.Second, 10*time.Millisecond, "second reactor should have received exactly one evidence")
-	require.EqualValues(t, []types.Evidence{evList[0]}, peerEv)
+	peerEv, _ := pools[1].PendingEvidence(10000)
+	assert.EqualValues(t, []types.Evidence{evList[0]}, peerEv)
 
 	// the last evidence is committed and the second reactor catches up in state to the first
 	// reactor. We therefore expect that the second reactor only receives one more evidence, the
 	// one that is still pending and not the evidence that has already been committed.
 	state.LastBlockHeight++
-
-	// Must update peer state before committing evList[2]: the commit wakes up the broadcast
-	// goroutine, which must already see the new peer height or it will skip evList[1].
-	peer = reactors[0].Switch.Peers().Copy()[0]
-	ps = peerState{height}
-	peer.Set(types.PeerStateKey, ps)
-
 	pools[0].Update(state, []types.Evidence{evList[2]})
 	// the first reactor should have the two remaining pending evidence
 	require.EqualValues(t, uint32(2), pools[0].Size())
 
 	// now update the state of the second reactor
 	pools[1].Update(state, types.EvidenceList{})
+	peer = reactors[0].Switch.Peers().List()[0]
+	ps = peerState{height}
+	peer.Set(types.PeerStateKey, ps)
 
-	require.Eventually(t, func() bool {
-		peerEv, _ = pools[1].PendingEvidence(1000)
-		return len(peerEv) == 2
-	}, 3*time.Second, 10*time.Millisecond, "second reactor should have received exactly two evidence after state catch-up")
-	require.EqualValues(t, []types.Evidence{evList[0], evList[1]}, peerEv)
+	// wait to see that only two evidence is sent
+	time.Sleep(300 * time.Millisecond)
+
+	peerEv, _ = pools[1].PendingEvidence(1000)
+	assert.EqualValues(t, []types.Evidence{evList[0], evList[1]}, peerEv)
 }
 
 func TestReactorBroadcastEvidenceMemoryLeak(t *testing.T) {
@@ -215,7 +208,7 @@ func TestReactorBroadcastEvidenceMemoryLeak(t *testing.T) {
 	// i.e. broadcastEvidenceRoutine finishes when peer is stopped
 	defer leaktest.CheckTimeout(t, 10*time.Second)()
 
-	p.On("Send", mock.MatchedBy(func(i any) bool {
+	p.On("Send", mock.MatchedBy(func(i interface{}) bool {
 		e, ok := i.(p2p.Envelope)
 		return ok && e.ChannelID == evidence.EvidenceChannel
 	})).Return(false)
@@ -236,7 +229,7 @@ func TestReactorBroadcastEvidenceMemoryLeak(t *testing.T) {
 // evidenceLogger is a TestingLogger which uses a different
 // color for each validator ("validator" key must exist).
 func evidenceLogger() log.Logger {
-	return log.TestingLoggerWithColorFn(func(keyvals ...any) term.FgBgColor {
+	return log.TestingLoggerWithColorFn(func(keyvals ...interface{}) term.FgBgColor {
 		for i := 0; i < len(keyvals)-1; i += 2 {
 			if keyvals[i] == "validator" {
 				return term.FgBgColor{Fg: term.Color(uint8(keyvals[i+1].(int) + 1))}
@@ -246,8 +239,10 @@ func evidenceLogger() log.Logger {
 	})
 }
 
-// create N evidence reactors and pools without connecting peers
-func makeReactorsAndPools(config *cfg.Config, stateStores []sm.Store) ([]*evidence.Reactor, []*evidence.Pool) {
+// connect N evidence reactors through N switches
+func makeAndConnectReactorsAndPools(config *cfg.Config, stateStores []sm.Store) ([]*evidence.Reactor,
+	[]*evidence.Pool,
+) {
 	N := len(stateStores)
 
 	reactors := make([]*evidence.Reactor, N)
@@ -273,30 +268,9 @@ func makeReactorsAndPools(config *cfg.Config, stateStores []sm.Store) ([]*eviden
 	p2p.MakeConnectedSwitches(config.P2P, N, func(i int, s *p2p.Switch) *p2p.Switch {
 		s.AddReactor("EVIDENCE", reactors[i])
 		return s
-	}, func(_ []*p2p.Switch, _, _ int) {})
+	}, p2p.Connect2Switches)
 
 	return reactors, pools
-}
-
-func makeAndConnectReactorsAndPools(config *cfg.Config, stateStores []sm.Store) ([]*evidence.Reactor,
-	[]*evidence.Pool,
-) {
-	reactors, pools := makeReactorsAndPools(config, stateStores)
-	switches := switchesFromReactors(reactors)
-	for i := 0; i < len(switches); i++ {
-		for j := i + 1; j < len(switches); j++ {
-			p2p.Connect2Switches(switches, i, j)
-		}
-	}
-	return reactors, pools
-}
-
-func switchesFromReactors(reactors []*evidence.Reactor) []*p2p.Switch {
-	switches := make([]*p2p.Switch, len(reactors))
-	for i, r := range reactors {
-		switches[i] = r.Switch.(*p2p.Switch)
-	}
-	return switches
 }
 
 // wait for all evidence on all reactors
@@ -424,6 +398,7 @@ func TestEvidenceVectors(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		tc := tc
 
 		evi := make([]cmtproto.Evidence, len(tc.evidenceList))
 		for i := 0; i < len(tc.evidenceList); i++ {

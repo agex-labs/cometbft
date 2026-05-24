@@ -72,16 +72,16 @@ func (s *Subscription) cancel(err error) {
 
 // Message glues data and events together.
 type Message struct {
-	data   any
+	data   interface{}
 	events map[string][]string
 }
 
-func NewMessage(data any, events map[string][]string) Message {
+func NewMessage(data interface{}, events map[string][]string) Message {
 	return Message{data, events}
 }
 
 // Data returns an original data published.
-func (msg Message) Data() any {
+func (msg Message) Data() interface{} {
 	return msg.data
 }
 

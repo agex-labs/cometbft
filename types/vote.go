@@ -47,15 +47,6 @@ func NewConflictingVoteError(vote1, vote2 *Vote) *ErrVoteConflictingVotes {
 	}
 }
 
-// The vote extension is only valid for non-nil precommits.
-type ErrVoteExtensionInvalid struct {
-	ExtSignature []byte
-}
-
-func (err *ErrVoteExtensionInvalid) Error() string {
-	return fmt.Sprintf("extensions must be present IFF vote is a non-nil Precommit; extension signature: %X", err.ExtSignature)
-}
-
 // Address is hex bytes.
 type Address = crypto.Address
 
@@ -79,10 +70,6 @@ type Vote struct {
 // this is left up to the caller to decide whether to call ValidateBasic or
 // ValidateWithExtension.
 func VoteFromProto(pv *cmtproto.Vote) (*Vote, error) {
-	if pv == nil {
-		return nil, ErrVoteNil
-	}
-
 	blockID, err := BlockIDFromProto(&pv.BlockID)
 	if err != nil {
 		return nil, err
@@ -409,9 +396,6 @@ func VotesToProto(votes []*Vote) []*cmtproto.Vote {
 	return res
 }
 
-// SignAndCheckVote signs the vote with the given privVal and checks the vote.
-// It returns an error if the vote is invalid and a boolean indicating if the
-// error is recoverable or not.
 func SignAndCheckVote(
 	vote *Vote,
 	privVal PrivValidator,
@@ -420,38 +404,33 @@ func SignAndCheckVote(
 ) (bool, error) {
 	v := vote.ToProto()
 	if err := privVal.SignVote(chainID, v); err != nil {
-		// Failing to sign a vote has always been a recoverable error, this
-		// function keeps it that way.
-		return true, err
+		// Failing to sign a vote has always been a recoverable error, this function keeps it that way
+		return true, err // true = recoverable
 	}
 	vote.Signature = v.Signature
 
 	isPrecommit := vote.Type == cmtproto.PrecommitType
 	if !isPrecommit && extensionsEnabled {
 		// Non-recoverable because the caller passed parameters that don't make sense
-		return false, &ErrVoteExtensionInvalid{ExtSignature: v.ExtensionSignature}
+		return false, fmt.Errorf("only Precommit votes may have extensions enabled; vote type: %d", vote.Type)
 	}
 
 	isNil := vote.BlockID.IsZero()
 	extSignature := (len(v.ExtensionSignature) > 0)
-
-	// Error if prevote contains an extension signature
-	if extSignature && (!isPrecommit || isNil) {
+	if extSignature == (!isPrecommit || isNil) {
 		// Non-recoverable because the vote is malformed
-		return false, &ErrVoteExtensionInvalid{ExtSignature: v.ExtensionSignature}
+		return false, fmt.Errorf(
+			"extensions must be present IFF vote is a non-nil Precommit; present %t, vote type %d, is nil %t",
+			extSignature,
+			vote.Type,
+			isNil,
+		)
 	}
 
 	vote.ExtensionSignature = nil
 	if extensionsEnabled {
-		// Error if missing extension signature for non-nil Precommit
-		if !extSignature && isPrecommit && !isNil {
-			// Non-recoverable because the vote is malformed
-			return false, &ErrVoteExtensionInvalid{ExtSignature: v.ExtensionSignature}
-		}
-
 		vote.ExtensionSignature = v.ExtensionSignature
 	}
-
 	vote.Timestamp = v.Timestamp
 
 	return true, nil

@@ -15,7 +15,6 @@ import (
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtrand "github.com/cometbft/cometbft/libs/rand"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 )
 
 // Evidence represents any provable malicious activity by a validator.
@@ -126,7 +125,7 @@ func (dve *DuplicateVoteEvidence) Time() time.Time {
 // ValidateBasic performs basic validation.
 func (dve *DuplicateVoteEvidence) ValidateBasic() error {
 	if dve == nil {
-		return cmterrors.ErrRequiredField{Field: "duplicate_vote_evidence"}
+		return errors.New("empty duplicate vote evidence")
 	}
 
 	if dve.VoteA == nil || dve.VoteB == nil {
@@ -251,8 +250,7 @@ func (l *LightClientAttackEvidence) Bytes() []byte {
 // the malicious validators were and returns them. This is used both for forming the ByzantineValidators
 // field and for validating that it is correct. Validators are ordered based on validator power
 func (l *LightClientAttackEvidence) GetByzantineValidators(commonVals *ValidatorSet,
-	trusted *SignedHeader,
-) []*Validator {
+	trusted *SignedHeader) []*Validator {
 	var validators []*Validator
 	// First check if the header is invalid. This means that it is a lunatic attack and therefore we take the
 	// validators who are in the commonVals and voted for the lunatic header
@@ -299,7 +297,7 @@ func (l *LightClientAttackEvidence) GetByzantineValidators(commonVals *Validator
 	return validators
 }
 
-// ConflictingHeaderIsInvalid takes a trusted header and matches it against a conflicting header
+// ConflictingHeaderIsInvalid takes a trusted header and matches it againt a conflicting header
 // to determine whether the conflicting header was the product of a valid state transition
 // or not. If it is then all the deterministic fields of the header should be the same.
 // If not, it is an invalid header and constitutes a lunatic attack.
@@ -309,6 +307,7 @@ func (l *LightClientAttackEvidence) ConflictingHeaderIsInvalid(trustedHeader *He
 		!bytes.Equal(trustedHeader.ConsensusHash, l.ConflictingBlock.ConsensusHash) ||
 		!bytes.Equal(trustedHeader.AppHash, l.ConflictingBlock.AppHash) ||
 		!bytes.Equal(trustedHeader.LastResultsHash, l.ConflictingBlock.LastResultsHash)
+
 }
 
 // Hash returns the hash of the header and the commonHeight. This is designed to cause hash collisions
@@ -338,10 +337,10 @@ func (l *LightClientAttackEvidence) Height() int64 {
 // String returns a string representation of LightClientAttackEvidence
 func (l *LightClientAttackEvidence) String() string {
 	return fmt.Sprintf(`LightClientAttackEvidence{
-		ConflictingBlock: %v,
-		CommonHeight: %d,
-		ByzatineValidators: %v,
-		TotalVotingPower: %d,
+		ConflictingBlock: %v, 
+		CommonHeight: %d, 
+		ByzatineValidators: %v, 
+		TotalVotingPower: %d, 
 		Timestamp: %v}#%X`,
 		l.ConflictingBlock.String(), l.CommonHeight, l.ByzantineValidators,
 		l.TotalVotingPower, l.Timestamp, l.Hash())
@@ -359,9 +358,6 @@ func (l *LightClientAttackEvidence) ValidateBasic() error {
 	}
 
 	// this check needs to be done before we can run validate basic
-	if l.ConflictingBlock.SignedHeader == nil {
-		return errors.New("conflicting block missing signed header")
-	}
 	if l.ConflictingBlock.Header == nil {
 		return errors.New("conflicting block missing header")
 	}
@@ -417,7 +413,7 @@ func (l *LightClientAttackEvidence) ToProto() (*cmtproto.LightClientAttackEviden
 // LightClientAttackEvidenceFromProto decodes protobuf
 func LightClientAttackEvidenceFromProto(lpb *cmtproto.LightClientAttackEvidence) (*LightClientAttackEvidence, error) {
 	if lpb == nil {
-		return nil, cmterrors.ErrRequiredField{Field: "light_client_attack_evidence"}
+		return nil, errors.New("empty light client attack evidence")
 	}
 
 	conflictingBlock, err := LightBlockFromProto(lpb.ConflictingBlock)
@@ -586,18 +582,15 @@ func (err *ErrEvidenceOverflow) Error() string {
 
 // unstable - use only for testing
 
-// NewMockDuplicateVoteEvidence assumes the round to be 0 and the validator
-// index to be 0
+// assumes the round to be 0 and the validator index to be 0
 func NewMockDuplicateVoteEvidence(height int64, time time.Time, chainID string) (*DuplicateVoteEvidence, error) {
 	val := NewMockPV()
 	return NewMockDuplicateVoteEvidenceWithValidator(height, time, val, chainID)
 }
 
-// NewMockDuplicateVoteEvidenceWithValidator assumes voting power to be 10
-// and validator to be the only one in the set
+// assumes voting power to be 10 and validator to be the only one in the set
 func NewMockDuplicateVoteEvidenceWithValidator(height int64, time time.Time,
-	pv PrivValidator, chainID string,
-) (*DuplicateVoteEvidence, error) {
+	pv PrivValidator, chainID string) (*DuplicateVoteEvidence, error) {
 	pubKey, err := pv.GetPubKey()
 	if err != nil {
 		return nil, err
@@ -621,8 +614,7 @@ func NewMockDuplicateVoteEvidenceWithValidator(height int64, time time.Time,
 }
 
 func makeMockVote(height int64, round, index int32, addr Address,
-	blockID BlockID, time time.Time,
-) *Vote {
+	blockID BlockID, time time.Time) *Vote {
 	return &Vote{
 		Type:             cmtproto.SignedMsgType(2),
 		Height:           height,

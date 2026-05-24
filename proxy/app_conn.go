@@ -32,8 +32,6 @@ type AppConnMempool interface {
 
 	CheckTx(context.Context, *types.RequestCheckTx) (*types.ResponseCheckTx, error)
 	CheckTxAsync(context.Context, *types.RequestCheckTx) (*abcicli.ReqRes, error)
-	InsertTx(context.Context, *types.RequestInsertTx) (*types.ResponseInsertTx, error)
-	ReapTxs(context.Context, *types.RequestReapTxs) (*types.ResponseReapTxs, error)
 	Flush(context.Context) error
 }
 
@@ -81,8 +79,7 @@ func (app *appConnConsensus) InitChain(ctx context.Context, req *types.RequestIn
 }
 
 func (app *appConnConsensus) PrepareProposal(ctx context.Context,
-	req *types.RequestPrepareProposal,
-) (*types.ResponsePrepareProposal, error) {
+	req *types.RequestPrepareProposal) (*types.ResponsePrepareProposal, error) {
 	defer addTimeSample(app.metrics.MethodTimingSeconds.With("method", "prepare_proposal", "type", "sync"))()
 	return app.appConn.PrepareProposal(ctx, req)
 }
@@ -148,16 +145,6 @@ func (app *appConnMempool) CheckTx(ctx context.Context, req *types.RequestCheckT
 func (app *appConnMempool) CheckTxAsync(ctx context.Context, req *types.RequestCheckTx) (*abcicli.ReqRes, error) {
 	defer addTimeSample(app.metrics.MethodTimingSeconds.With("method", "check_tx", "type", "async"))()
 	return app.appConn.CheckTxAsync(ctx, req)
-}
-
-func (app *appConnMempool) InsertTx(ctx context.Context, req *types.RequestInsertTx) (*types.ResponseInsertTx, error) {
-	defer addTimeSample(app.metrics.MethodTimingSeconds.With("method", "insert_tx", "type", "sync"))()
-	return app.appConn.InsertTx(ctx, req)
-}
-
-func (app *appConnMempool) ReapTxs(ctx context.Context, req *types.RequestReapTxs) (*types.ResponseReapTxs, error) {
-	defer addTimeSample(app.metrics.MethodTimingSeconds.With("method", "reap_txs", "type", "sync"))()
-	return app.appConn.ReapTxs(ctx, req)
 }
 
 //------------------------------------------------
@@ -234,7 +221,7 @@ func (app *appConnSnapshot) ApplySnapshotChunk(ctx context.Context, req *types.R
 }
 
 // addTimeSample returns a function that, when called, adds an observation to m.
-// The observation added to m is the number of seconds elapsed since addTimeSample
+// The observation added to m is the number of seconds ellapsed since addTimeSample
 // was initially called. addTimeSample is meant to be called in a defer to calculate
 // the amount of time a function takes to complete.
 func addTimeSample(m metrics.Histogram) func() {

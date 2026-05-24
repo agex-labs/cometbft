@@ -1,11 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/BurntSushi/toml"
+
 	"github.com/cometbft/cometbft/test/e2e/app"
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 )
 
 // Config is the application configuration.
@@ -25,8 +26,6 @@ type Config struct {
 	KeyType                    string                      `toml:"key_type"`
 	VoteExtensionsEnableHeight int64                       `toml:"vote_extensions_enable_height"`
 	VoteExtensionsUpdateHeight int64                       `toml:"vote_extensions_update_height"`
-	VoteExtensionSize          uint                        `toml:"vote_extension_size"`
-	AppSideMempool             bool                        `toml:"app_side_mempool"`
 }
 
 // App extracts out the application specific configuration parameters
@@ -40,8 +39,6 @@ func (cfg *Config) App() *app.Config {
 		PersistInterval:            cfg.PersistInterval,
 		VoteExtensionsEnableHeight: cfg.VoteExtensionsEnableHeight,
 		VoteExtensionsUpdateHeight: cfg.VoteExtensionsUpdateHeight,
-		VoteExtensionSize:          cfg.VoteExtensionSize,
-		AppSideMempool:             cfg.AppSideMempool,
 	}
 }
 
@@ -62,13 +59,13 @@ func LoadConfig(file string) (*Config, error) {
 // Validate validates the configuration. We don't do exhaustive config
 // validation here, instead relying on Testnet.Validate() to handle it.
 //
-
+//nolint:goconst
 func (cfg Config) Validate() error {
 	switch {
 	case cfg.ChainID == "":
-		return cmterrors.ErrRequiredField{Field: "chain_id"}
+		return errors.New("chain_id parameter is required")
 	case cfg.Listen == "" && cfg.Protocol != "builtin" && cfg.Protocol != "builtin_connsync":
-		return cmterrors.ErrRequiredField{Field: "listen"}
+		return errors.New("listen parameter is required")
 	default:
 		return nil
 	}

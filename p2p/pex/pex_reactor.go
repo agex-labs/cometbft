@@ -26,7 +26,7 @@ const (
 	// NOTE: dont use massive DNS name ..
 	maxAddressSize = 256
 
-	// NOTE: amplification factor!
+	// NOTE: amplificaiton factor!
 	// small request results in up to maxMsgSize response
 	maxMsgSize = maxAddressSize * maxGetSelection
 
@@ -83,7 +83,6 @@ type Reactor struct {
 
 	book              AddrBook
 	config            *ReactorConfig
-	ensurePeersCh     chan struct{} // Wakes up ensurePeersRoutine()
 	ensurePeersPeriod time.Duration // TODO: should go in the config
 
 	// maps to prevent abuse
@@ -132,7 +131,6 @@ func NewReactor(b AddrBook, config *ReactorConfig) *Reactor {
 	r := &Reactor{
 		book:                 b,
 		config:               config,
-		ensurePeersCh:        make(chan struct{}),
 		ensurePeersPeriod:    defaultEnsurePeersPeriod,
 		requestsSent:         cmap.NewCMap(),
 		lastReceivedRequests: cmap.NewCMap(),
@@ -217,7 +215,7 @@ func (r *Reactor) AddPeer(p Peer) {
 }
 
 // RemovePeer implements Reactor by resetting peer's requests info.
-func (r *Reactor) RemovePeer(p Peer, _ any) {
+func (r *Reactor) RemovePeer(p Peer, _ interface{}) {
 	id := string(p.ID())
 	r.requestsSent.Delete(id)
 	r.lastReceivedRequests.Delete(id)
@@ -363,6 +361,14 @@ func (r *Reactor) ReceiveAddrs(addrs []*p2p.NetAddress, src Peer) error {
 		return err
 	}
 
+	srcIsSeed := false
+	for _, seedAddr := range r.seedAddrs {
+		if seedAddr.Equals(srcAddr) {
+			srcIsSeed = true
+			break
+		}
+	}
+
 	for _, netAddr := range addrs {
 		// NOTE: we check netAddr validity and routability in book#AddAddress.
 		err = r.book.AddAddress(netAddr, srcAddr)
@@ -372,16 +378,21 @@ func (r *Reactor) ReceiveAddrs(addrs []*p2p.NetAddress, src Peer) error {
 			// peer here too?
 			continue
 		}
-	}
 
-	// Try to connect to addresses coming from a seed node without waiting (#2093)
-	for _, seedAddr := range r.seedAddrs {
-		if seedAddr.Equals(srcAddr) {
-			select {
-			case r.ensurePeersCh <- struct{}{}:
-			default:
-			}
-			break
+		// If this address came from a seed node, try to connect to it without
+		// waiting (#2093)
+		if srcIsSeed {
+			go func(addr *p2p.NetAddress) {
+				err := r.dialPeer(addr)
+				if err != nil {
+					switch err.(type) {
+					case errMaxAttemptsToDial, errTooEarlyToDial, p2p.ErrCurrentlyDialingOrExistingAddress:
+						r.Logger.Debug(err.Error(), "addr", addr)
+					default:
+						r.Logger.Debug(err.Error(), "addr", addr)
+					}
+				}
+			}(netAddr)
 		}
 	}
 
@@ -418,16 +429,14 @@ func (r *Reactor) ensurePeersRoutine() {
 
 	// fire once immediately.
 	// ensures we dial the seeds right away if the book is empty
-	r.ensurePeers(true)
+	r.ensurePeers()
 
 	// fire periodically
 	ticker := time.NewTicker(r.ensurePeersPeriod)
 	for {
 		select {
 		case <-ticker.C:
-			r.ensurePeers(true)
-		case <-r.ensurePeersCh:
-			r.ensurePeers(false)
+			r.ensurePeers()
 		case <-r.Quit():
 			ticker.Stop()
 			return
@@ -440,7 +449,7 @@ func (r *Reactor) ensurePeersRoutine() {
 // heuristic that we haven't perfected yet, or, perhaps is manually edited by
 // the node operator. It should not be used to compute what addresses are
 // already connected or not.
-func (r *Reactor) ensurePeers(ensurePeersPeriodElapsed bool) {
+func (r *Reactor) ensurePeers() {
 	var (
 		out, in, dial = r.Switch.NumPeers()
 		numToDial     = r.Switch.MaxNumOutboundPeers() - (out + dial)
@@ -458,7 +467,7 @@ func (r *Reactor) ensurePeers(ensurePeersPeriodElapsed bool) {
 	}
 
 	// bias to prefer more vetted peers when we have fewer connections.
-	// not perfect, but somewhat ensures that we prioritize connecting to more-vetted
+	// not perfect, but somewhate ensures that we prioritize connecting to more-vetted
 	// NOTE: range here is [10, 90]. Too high ?
 	newBias := cmtmath.MinInt(out, 8)*10 + 10
 
@@ -506,8 +515,10 @@ func (r *Reactor) ensurePeers(ensurePeersPeriodElapsed bool) {
 	if r.book.NeedMoreAddrs() {
 
 		// 1) Pick a random peer and ask for more.
-		peer := r.Switch.Peers().Random()
-		if peer != nil {
+		peers := r.Switch.Peers().List()
+		peersCount := len(peers)
+		if peersCount > 0 {
+			peer := peers[cmtrand.Int()%peersCount]
 			r.Logger.Info("We need more addresses. Sending pexRequest to random peer", "peer", peer)
 			r.RequestAddrs(peer)
 		}
@@ -617,11 +628,11 @@ func (r *Reactor) dialSeeds() {
 		case nil, p2p.ErrCurrentlyDialingOrExistingAddress:
 			return
 		}
-		r.Logger.Error("Error dialing seed", "err", err, "seed", seedAddr)
+		r.Switch.Logger.Error("Error dialing seed", "err", err, "seed", seedAddr)
 	}
 	// do not write error message if there were no seeds specified in config
 	if len(r.seedAddrs) > 0 {
-		r.Logger.Error("Couldn't connect to any seeds")
+		r.Switch.Logger.Error("Couldn't connect to any seeds")
 	}
 }
 
@@ -731,7 +742,7 @@ func (r *Reactor) cleanupCrawlPeerInfos() {
 
 // attemptDisconnects checks if we've been with each peer long enough to disconnect
 func (r *Reactor) attemptDisconnects() {
-	for _, peer := range r.Switch.Peers().Copy() {
+	for _, peer := range r.Switch.Peers().List() {
 		if peer.Status().Duration < r.config.SeedDisconnectWaitPeriod {
 			continue
 		}

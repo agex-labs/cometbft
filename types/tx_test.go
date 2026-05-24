@@ -123,8 +123,9 @@ func testTxProofUnchangable(t *testing.T) {
 	}
 }
 
-// assertBadProof makes sure that the proof doesn't deserialize into something valid.
+// This makes sure that the proof doesn't deserialize into something valid.
 func assertBadProof(t *testing.T, root []byte, bad []byte, good TxProof) {
+
 	var (
 		proof   TxProof
 		pbProof cmtproto.TxProof

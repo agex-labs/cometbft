@@ -5,12 +5,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 
 	"github.com/cometbft/cometbft/abci/example/kvstore"
 	rpchttp "github.com/cometbft/cometbft/rpc/client/http"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
-	"github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	rpctest "github.com/cometbft/cometbft/rpc/test"
 )
 
@@ -30,11 +28,7 @@ func ExampleHTTP_simple() {
 	// Create a transaction
 	k := []byte("name")
 	v := []byte("satoshi")
-	tx := bytes.Join([][]byte{
-		k,
-		[]byte("="),
-		v,
-	}, nil)
+	tx := append(k, append([]byte("="), v...)...)
 
 	// Broadcast the transaction and wait for it to commit (rather use
 	// c.BroadcastTxSync though in production).
@@ -88,11 +82,11 @@ func ExampleHTTP_batching() {
 	// Create our two transactions
 	k1 := []byte("firstName")
 	v1 := []byte("satoshi")
-	tx1 := bytes.Join([][]byte{k1, []byte("="), v1}, nil)
+	tx1 := append(k1, append([]byte("="), v1...)...)
 
 	k2 := []byte("lastName")
 	v2 := []byte("nakamoto")
-	tx2 := bytes.Join([][]byte{k2, []byte("="), v2}, nil)
+	tx2 := append(k2, append([]byte("="), v2...)...)
 
 	txs := [][]byte{tx1, tx2}
 
@@ -140,56 +134,4 @@ func ExampleHTTP_batching() {
 	// Output:
 	// firstName = satoshi
 	// lastName = nakamoto
-}
-
-// Test the maximum batch request size middleware.
-func ExampleHTTP_maxBatchSize() {
-	// Start a CometBFT node (and kvstore) in the background to test against
-	app := kvstore.NewInMemoryApplication()
-	node := rpctest.StartTendermint(app, rpctest.RecreateConfig, rpctest.SuppressStdout, rpctest.MaxReqBatchSize)
-
-	// Change the max_request_batch_size
-	node.Config().RPC.MaxRequestBatchSize = 2
-
-	// Create our RPC client
-	rpcAddr := rpctest.GetConfig().RPC.ListenAddress
-	c, err := rpchttp.New(rpcAddr, "/websocket")
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	defer rpctest.StopTendermint(node)
-
-	// Create a new batch
-	batch := c.NewBatch()
-
-	for i := 1; i <= 5; i++ {
-		if _, err := batch.Health(context.Background()); err != nil {
-			log.Fatal(err) //nolint:gocritic
-		}
-	}
-
-	// Send the requests
-	results, err := batch.Send(context.Background())
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Each result in the returned list is the deserialized result of each
-	// respective status response
-	for _, result := range results {
-		rpcError, ok := result.(*types.RPCError)
-		if !ok {
-			log.Fatal("invalid result type")
-		}
-		if !strings.Contains(rpcError.Data, "batch request exceeds maximum") {
-			fmt.Println("Error message does not contain 'Max Request Batch Exceeded'")
-		} else {
-			// The max request batch size rpcError has been returned
-			fmt.Println("Max Request Batch Exceeded")
-		}
-	}
-
-	// Output:
-	// Max Request Batch Exceeded
 }

@@ -15,10 +15,12 @@ const (
 	MetricsSubsystem = "p2p"
 )
 
-// valueToLabelRegexp is used to find the golang package name and type name
-// so that the name can be turned into a prometheus label where the characters
-// in the label do not include prometheus special characters such as '*' and '.'.
-var valueToLabelRegexp = regexp.MustCompile(`\*?(\w+)\.(.*)`)
+var (
+	// valueToLabelRegexp is used to find the golang package name and type name
+	// so that the name can be turned into a prometheus label where the characters
+	// in the label do not include prometheus special characters such as '*' and '.'.
+	valueToLabelRegexp = regexp.MustCompile(`\*?(\w+)\.(.*)`)
+)
 
 //go:generate go run ../scripts/metricsgen -struct=Metrics
 
@@ -30,24 +32,14 @@ type Metrics struct {
 	PeerReceiveBytesTotal metrics.Counter `metrics_labels:"peer_id,chID"`
 	// Number of bytes sent to a given peer.
 	PeerSendBytesTotal metrics.Counter `metrics_labels:"peer_id,chID"`
-	// Number of messages that are currently being sent to a given peer.
-	PeerSendQueueSize metrics.Gauge `metrics_labels:"peer_id"`
+	// Pending bytes to be sent to a given peer.
+	PeerPendingSendBytes metrics.Gauge `metrics_labels:"peer_id"`
 	// Number of transactions submitted by each peer.
 	NumTxs metrics.Gauge `metrics_labels:"peer_id"`
 	// Number of bytes of each message type received.
 	MessageReceiveBytesTotal metrics.Counter `metrics_labels:"message_type"`
 	// Number of bytes of each message type sent.
 	MessageSendBytesTotal metrics.Counter `metrics_labels:"message_type"`
-	// Number of messages received before being processed by the reactor
-	MessagesReceived metrics.Counter `metrics_labels:"message_type,reactor"`
-	// Number of messages in flight (wip by reactor)
-	MessagesReactorInFlight metrics.Gauge `metrics_labels:"message_type,reactor"`
-	// Duration between receiving a message and submitting it to the reactor
-	MessagesReactorPendingDuration metrics.Histogram `metrics_labels:"message_type,reactor"`
-	// Duration of the message receive operation by reactor
-	MessageReactorReceiveDuration metrics.Histogram `metrics_labels:"message_type,reactor"`
-	// Concurrency of the incoming message queue for a given reactor
-	MessageReactorQueueConcurrency metrics.Gauge `metrics_labels:"reactor"`
 }
 
 type metricsLabelCache struct {
@@ -59,7 +51,7 @@ type metricsLabelCache struct {
 // type that is passed in.
 // This method uses a map on the Metrics struct so that each label name only needs
 // to be produced once to prevent expensive string operations.
-func (m *metricsLabelCache) ValueToMetricLabel(i any) string {
+func (m *metricsLabelCache) ValueToMetricLabel(i interface{}) string {
 	t := reflect.TypeOf(i)
 	m.mtx.RLock()
 

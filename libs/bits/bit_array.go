@@ -3,7 +3,6 @@ package bits
 import (
 	"encoding/binary"
 	"fmt"
-	"math/bits"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,31 +27,11 @@ func NewBitArray(bits int) *BitArray {
 	}
 	return &BitArray{
 		Bits:  bits,
-		Elems: make([]uint64, numElements(bits)),
+		Elems: make([]uint64, (bits+63)/64),
 	}
 }
 
-// NewBitArrayFromFn returns a new bit array.
-// It returns nil if the number of bits is zero.
-// It initializes the `i`th bit to the value of `fn(i)`.
-func NewBitArrayFromFn(bits int, fn func(int) bool) *BitArray {
-	if bits <= 0 {
-		return nil
-	}
-	bA := &BitArray{
-		Bits:  bits,
-		Elems: make([]uint64, numElements(bits)),
-	}
-	for i := 0; i < bits; i++ {
-		v := fn(i)
-		if v {
-			bA.Elems[i/64] |= (uint64(1) << uint(i%64))
-		}
-	}
-	return bA
-}
-
-// Size returns the number of bits in the bitarray.
+// Size returns the number of bits in the bitarray
 func (bA *BitArray) Size() int {
 	if bA == nil {
 		return 0
@@ -90,7 +69,7 @@ func (bA *BitArray) SetIndex(i int, v bool) bool {
 }
 
 func (bA *BitArray) setIndex(i int, v bool) bool {
-	if i >= bA.Bits || i/64 >= len(bA.Elems) {
+	if i >= bA.Bits {
 		return false
 	}
 	if v {
@@ -121,7 +100,7 @@ func (bA *BitArray) copy() *BitArray {
 }
 
 func (bA *BitArray) copyBits(bits int) *BitArray {
-	c := make([]uint64, numElements(bits))
+	c := make([]uint64, (bits+63)/64)
 	copy(c, bA.Elems)
 	return &BitArray{
 		Bits:  bits,
@@ -130,7 +109,7 @@ func (bA *BitArray) copyBits(bits int) *BitArray {
 }
 
 // Or returns a bit array resulting from a bitwise OR of the two bit arrays.
-// If the two bit-arrays have different lengths, Or right-pads the smaller of the two bit-arrays with zeroes.
+// If the two bit-arrys have different lengths, Or right-pads the smaller of the two bit-arrays with zeroes.
 // Thus the size of the return value is the maximum of the two provided bit arrays.
 func (bA *BitArray) Or(o *BitArray) *BitArray {
 	if bA == nil && o == nil {
@@ -155,7 +134,7 @@ func (bA *BitArray) Or(o *BitArray) *BitArray {
 }
 
 // And returns a bit array resulting from a bitwise AND of the two bit arrays.
-// If the two bit-arrays have different lengths, this truncates the larger of the two bit-arrays from the right.
+// If the two bit-arrys have different lengths, this truncates the larger of the two bit-arrays from the right.
 // Thus the size of the return value is the minimum of the two provided bit arrays.
 func (bA *BitArray) And(o *BitArray) *BitArray {
 	if bA == nil || o == nil {
@@ -268,74 +247,44 @@ func (bA *BitArray) PickRandom() (int, bool) {
 	}
 
 	bA.mtx.Lock()
-	numTrueIndices := bA.getNumTrueIndices()
-	if numTrueIndices == 0 { // no bits set to true
-		bA.mtx.Unlock()
-		return 0, false
-	}
-	index := bA.getNthTrueIndex(cmtrand.Intn(numTrueIndices))
+	trueIndices := bA.getTrueIndices()
 	bA.mtx.Unlock()
-	if index == -1 {
+
+	if len(trueIndices) == 0 { // no bits set to true
 		return 0, false
 	}
-	return index, true
+
+	return trueIndices[cmtrand.Intn(len(trueIndices))], true
 }
 
-func (bA *BitArray) getNumTrueIndices() int {
-	if bA.Size() == 0 || len(bA.Elems) == 0 || len(bA.Elems) != numElements(bA.Size()) {
-		// size and elements must be valid to do this calc
-		return 0
-	}
-
-	count := 0
+func (bA *BitArray) getTrueIndices() []int {
+	trueIndices := make([]int, 0, bA.Bits)
+	curBit := 0
 	numElems := len(bA.Elems)
-	// handle all elements except the last one
+	// set all true indices
 	for i := 0; i < numElems-1; i++ {
-		count += bits.OnesCount64(bA.Elems[i])
+		elem := bA.Elems[i]
+		if elem == 0 {
+			curBit += 64
+			continue
+		}
+		for j := 0; j < 64; j++ {
+			if (elem & (uint64(1) << uint64(j))) > 0 {
+				trueIndices = append(trueIndices, curBit)
+			}
+			curBit++
+		}
 	}
 	// handle last element
-	numFinalBits := bA.Bits - (numElems-1)*64
+	lastElem := bA.Elems[numElems-1]
+	numFinalBits := bA.Bits - curBit
 	for i := 0; i < numFinalBits; i++ {
-		if (bA.Elems[numElems-1] & (uint64(1) << uint64(i))) > 0 {
-			count++
+		if (lastElem & (uint64(1) << uint64(i))) > 0 {
+			trueIndices = append(trueIndices, curBit)
 		}
+		curBit++
 	}
-	return count
-}
-
-// getNthTrueIndex returns the index of the nth true bit in the bit array.
-// n is 0 indexed. (e.g. for bitarray x__x, getNthTrueIndex(0) returns 0).
-// If there is no such value, it returns -1.
-func (bA *BitArray) getNthTrueIndex(n int) int {
-	numElems := len(bA.Elems)
-	count := 0
-
-	// Iterate over each element
-	for i := 0; i < numElems; i++ {
-		// Count set bits in the current element
-		setBits := bits.OnesCount64(bA.Elems[i])
-
-		// If the count of set bits in this element plus the count so far
-		// is greater than or equal to n, then the nth bit must be in this element
-		if count+setBits >= n {
-			// Find the index of the nth set bit within this element
-			for j := 0; j < 64; j++ {
-				if bA.Elems[i]&(1<<uint(j)) != 0 {
-					if count == n {
-						// Calculate the absolute index of the set bit
-						return i*64 + j
-					}
-					count++
-				}
-			}
-		} else {
-			// If the count is not enough, continue to the next element
-			count += setBits
-		}
-	}
-
-	// If we reach here, it means n is out of range
-	return -1
+	return trueIndices
 }
 
 // String returns a string representation of BitArray: BA{<bit-string>},
@@ -401,7 +350,7 @@ func (bA *BitArray) Bytes() []byte {
 }
 
 // Update sets the bA's bits to be that of the other bit array.
-// The copying begins from the beginning of both bit arrays.
+// The copying begins from the begin of both bit arrays.
 func (bA *BitArray) Update(o *BitArray) {
 	if bA == nil || o == nil {
 		return
@@ -460,13 +409,6 @@ func (bA *BitArray) UnmarshalJSON(bz []byte) error {
 	// Construct new BitArray and copy over.
 	numBits := len(bits)
 	bA2 := NewBitArray(numBits)
-	if bA2 == nil {
-		// Treat it as if we encountered the case: b == "null"
-		bA.Bits = 0
-		bA.Elems = nil
-		return nil
-	}
-
 	for i := 0; i < numBits; i++ {
 		if bits[i] == 'x' {
 			bA2.SetIndex(i, true)
@@ -499,23 +441,4 @@ func (bA *BitArray) FromProto(protoBitArray *cmtprotobits.BitArray) {
 	if len(protoBitArray.Elems) > 0 {
 		bA.Elems = protoBitArray.Elems
 	}
-}
-
-// ValidateBasic validates a BitArray. Note that a nil BitArray and BitArray of
-// size 0 bits is valid. However the number of Bits and Elems be valid based on
-// each other.
-func (bA *BitArray) ValidateBasic() error {
-	if bA == nil {
-		return nil
-	}
-
-	expectedElems := numElements(bA.Size())
-	if expectedElems != len(bA.Elems) {
-		return fmt.Errorf("mismatch between specified number of bits %d, and number of elements %d, expected %d elements", bA.Size(), len(bA.Elems), expectedElems)
-	}
-	return nil
-}
-
-func numElements(bits int) int {
-	return (bits + 63) / 64
 }

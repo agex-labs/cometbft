@@ -8,10 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
-
-	cmterrors "github.com/cometbft/cometbft/types/errors"
 
 	"github.com/cometbft/cometbft/version"
 )
@@ -30,9 +27,9 @@ const (
 	// DefaultLogLevel defines a default log level as INFO.
 	DefaultLogLevel = "info"
 
-	DefaultCometDir  = ".cometbft"
-	DefaultConfigDir = "config"
-	DefaultDataDir   = "data"
+	DefaultTendermintDir = ".cometbft"
+	DefaultConfigDir     = "config"
+	DefaultDataDir       = "data"
 
 	DefaultConfigFileName  = "config.toml"
 	DefaultGenesisJSONName = "genesis.json"
@@ -45,15 +42,6 @@ const (
 
 	MempoolTypeFlood = "flood"
 	MempoolTypeNop   = "nop"
-	MempoolTypeApp   = "app"
-
-	LibP2PLimitsModeDisabled = "disabled"
-	LibP2PLimitsModeDefault  = "default"
-	LibP2PLimitsModeCustom   = "custom"
-
-	v0 = "v0"
-	v1 = "v1"
-	v2 = "v2"
 )
 
 // NOTE: Most of the structs & relevant comments + the
@@ -129,7 +117,7 @@ func TestConfig() *Config {
 
 // SetRoot sets the RootDir for all Config structs
 func (cfg *Config) SetRoot(root string) *Config {
-	cfg.RootDir = root
+	cfg.BaseConfig.RootDir = root
 	cfg.RPC.RootDir = root
 	cfg.P2P.RootDir = root
 	cfg.Mempool.RootDir = root
@@ -144,25 +132,25 @@ func (cfg *Config) ValidateBasic() error {
 		return err
 	}
 	if err := cfg.RPC.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "rpc", Err: err}
+		return fmt.Errorf("error in [rpc] section: %w", err)
 	}
 	if err := cfg.P2P.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "p2p", Err: err}
+		return fmt.Errorf("error in [p2p] section: %w", err)
 	}
 	if err := cfg.Mempool.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "mempool", Err: err}
+		return fmt.Errorf("error in [mempool] section: %w", err)
 	}
 	if err := cfg.StateSync.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "statesync", Err: err}
+		return fmt.Errorf("error in [statesync] section: %w", err)
 	}
 	if err := cfg.BlockSync.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "blocksync", Err: err}
+		return fmt.Errorf("error in [blocksync] section: %w", err)
 	}
 	if err := cfg.Consensus.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "consensus", Err: err}
+		return fmt.Errorf("error in [consensus] section: %w", err)
 	}
 	if err := cfg.Instrumentation.ValidateBasic(); err != nil {
-		return ErrInSection{Section: "instrumentation", Err: err}
+		return fmt.Errorf("error in [instrumentation] section: %w", err)
 	}
 	if !cfg.Consensus.CreateEmptyBlocks && cfg.Mempool.Type == MempoolTypeNop {
 		return fmt.Errorf("`nop` mempool does not support create_empty_blocks = false")
@@ -180,7 +168,7 @@ func (cfg *Config) CheckDeprecated() []string {
 // BaseConfig
 
 // BaseConfig defines the base configuration for a CometBFT node
-type BaseConfig struct {
+type BaseConfig struct { //nolint: maligned
 
 	// The version of the CometBFT binary that created
 	// or last modified the config file
@@ -197,7 +185,7 @@ type BaseConfig struct {
 	// A custom human readable name for this node
 	Moniker string `mapstructure:"moniker"`
 
-	// Database backend: goleveldb | cleveldb | rocksdb
+	// Database backend: goleveldb | cleveldb | boltdb | rocksdb
 	// * goleveldb (github.com/syndtr/goleveldb - most popular implementation)
 	//   - pure go
 	//   - stable
@@ -205,6 +193,10 @@ type BaseConfig struct {
 	//   - fast
 	//   - requires gcc
 	//   - use cleveldb build tag (go build -tags cleveldb)
+	// * boltdb (uses etcd's fork of bolt - github.com/etcd-io/bbolt)
+	//   - EXPERIMENTAL
+	//   - may be faster is some use-cases (random reads - indexer)
+	//   - use boltdb build tag (go build -tags boltdb)
 	// * rocksdb (uses github.com/tecbot/gorocksdb)
 	//   - EXPERIMENTAL
 	//   - requires gcc
@@ -400,10 +392,6 @@ type RPCConfig struct {
 	// See https://github.com/tendermint/tendermint/issues/3435
 	TimeoutBroadcastTxCommit time.Duration `mapstructure:"timeout_broadcast_tx_commit"`
 
-	// Maximum number of requests that can be sent in a batch
-	// https://www.jsonrpc.org/specification#batch
-	MaxRequestBatchSize int `mapstructure:"max_request_batch_size"`
-
 	// Maximum size of request body, in bytes
 	MaxBodyBytes int64 `mapstructure:"max_body_bytes"`
 
@@ -452,9 +440,8 @@ func DefaultRPCConfig() *RPCConfig {
 		TimeoutBroadcastTxCommit:  10 * time.Second,
 		WebSocketWriteBufferSize:  defaultSubscriptionBufferSize,
 
-		MaxRequestBatchSize: 10,             // maximum requests in a JSON-RPC batch request
-		MaxBodyBytes:        int64(1000000), // 1MB
-		MaxHeaderBytes:      1 << 20,        // same as the net/http default
+		MaxBodyBytes:   int64(1000000), // 1MB
+		MaxHeaderBytes: 1 << 20,        // same as the net/http default
 
 		TLSCertFile: "",
 		TLSKeyFile:  "",
@@ -477,17 +464,19 @@ func (cfg *RPCConfig) ValidateBasic() error {
 		return errors.New("grpc_max_open_connections can't be negative")
 	}
 	if cfg.MaxOpenConnections < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_open_connections"}
+		return errors.New("max_open_connections can't be negative")
 	}
 	if cfg.MaxSubscriptionClients < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_subscription_clients"}
-
+		return errors.New("max_subscription_clients can't be negative")
 	}
 	if cfg.MaxSubscriptionsPerClient < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_subscriptions_per_client"}
+		return errors.New("max_subscriptions_per_client can't be negative")
 	}
 	if cfg.SubscriptionBufferSize < minSubscriptionBufferSize {
-		return ErrSubscriptionBufferSizeInvalid
+		return fmt.Errorf(
+			"experimental_subscription_buffer_size must be >= %d",
+			minSubscriptionBufferSize,
+		)
 	}
 	if cfg.WebSocketWriteBufferSize < cfg.SubscriptionBufferSize {
 		return fmt.Errorf(
@@ -496,16 +485,13 @@ func (cfg *RPCConfig) ValidateBasic() error {
 		)
 	}
 	if cfg.TimeoutBroadcastTxCommit < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_broadcast_tx_commit"}
-	}
-	if cfg.MaxRequestBatchSize < 0 {
-		return errors.New("max_request_batch_size can't be negative")
+		return errors.New("timeout_broadcast_tx_commit can't be negative")
 	}
 	if cfg.MaxBodyBytes < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_body_bytes"}
+		return errors.New("max_body_bytes can't be negative")
 	}
 	if cfg.MaxHeaderBytes < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_header_bytes"}
+		return errors.New("max_header_bytes can't be negative")
 	}
 	return nil
 }
@@ -543,7 +529,7 @@ func (cfg RPCConfig) IsTLSEnabled() bool {
 // P2PConfig
 
 // P2PConfig defines the configuration options for the CometBFT peer-to-peer networking layer
-type P2PConfig struct {
+type P2PConfig struct { //nolint: maligned
 	RootDir string `mapstructure:"home"`
 
 	// Address to listen for incoming connections
@@ -593,9 +579,6 @@ type P2PConfig struct {
 	// Set true to enable the peer-exchange reactor
 	PexReactor bool `mapstructure:"pex"`
 
-	// LibP2PConfig (experimental) configuration for go-libp2p
-	LibP2PConfig LibP2PConfig `mapstructure:"libp2p"`
-
 	// Seed mode, in which node constantly crawls the network and looks for
 	// peers. If another node asks it for addresses, it responds and disconnects.
 	//
@@ -621,79 +604,6 @@ type P2PConfig struct {
 	TestFuzzConfig *FuzzConnConfig `mapstructure:"test_fuzz_config"`
 }
 
-// LibP2PConfig defines the configuration options for the go-libp2p networking layer
-type LibP2PConfig struct {
-	// Enabled set true to use go-libp2p for networking
-	Enabled bool `mapstructure:"enabled"`
-
-	// BootstrapPeers list of peers to bootstrap the libp2p host
-	BootstrapPeers []LibP2PBootstrapPeer `mapstructure:"bootstrap_peers"`
-
-	// Scaler optional configuration for reactor queue auto scaling
-	Scaler LibP2PScaler `mapstructure:"scaler"`
-
-	// Limits configuration for libp2p resource manager.
-	Limits LibP2PLimits `mapstructure:"limits"`
-}
-
-// LibP2PBootstrapPeer is a bootstrap peer for this node
-type LibP2PBootstrapPeer struct {
-	// ip:port example: "192.0.2.0:65432"
-	Host string `mapstructure:"host"`
-	// id example: "12D3KooWJx9i35Vx1h6T6nVqQz4YW1r2J1Y2P2nY3N4N5N6N7N8N9N0"
-	ID string `mapstructure:"id"`
-
-	Private       bool `mapstructure:"private"`
-	Persistent    bool `mapstructure:"persistent"`
-	Unconditional bool `mapstructure:"unconditional"`
-}
-
-// ToTOMLInlineString returns a TOML-formatted string representation of the peer
-func (p *LibP2PBootstrapPeer) ToTOMLInlineString() string {
-	parts := make([]string, 0, 5)
-
-	parts = append(parts, `host = "`+p.Host+`"`)
-	parts = append(parts, `id = "`+p.ID+`"`)
-
-	if p.Private {
-		parts = append(parts, "private = true")
-	}
-	if p.Persistent {
-		parts = append(parts, "persistent = true")
-	}
-	if p.Unconditional {
-		parts = append(parts, "unconditional = true")
-	}
-
-	return "{ " + strings.Join(parts, ", ") + " }"
-}
-
-// LibP2PScaler is global scaler configuration for all reactors
-type LibP2PScaler struct {
-	MinWorkers       int                    `mapstructure:"min_workers"`
-	MaxWorkers       int                    `mapstructure:"max_workers"`
-	ThresholdLatency time.Duration          `mapstructure:"threshold_latency"`
-	Overrides        []LibP2PScalerOverride `mapstructure:"overrides"`
-}
-
-// LibP2PScalerOverride is a scaler override for a specific reactor
-type LibP2PScalerOverride struct {
-	Reactor          string        `mapstructure:"reactor"`
-	MinWorkers       int           `mapstructure:"min_workers"`
-	MaxWorkers       int           `mapstructure:"max_workers"`
-	ThresholdLatency time.Duration `mapstructure:"threshold_latency"`
-}
-
-// LibP2PLimits parameters for lib-p2p resource manager.
-type LibP2PLimits struct {
-	// Mode controls how limits are configured: disabled, default or custom (see below).
-	Mode string `mapstructure:"mode"`
-	// MaxPeers caps the number of simultaneously connected peers. Only used when mode is custom.
-	MaxPeers int `mapstructure:"max_peers"`
-	// MaxPeerStreams caps the number of concurrent streams per peer. Only used when mode is custom.
-	MaxPeerStreams int `mapstructure:"max_peer_streams"`
-}
-
 // DefaultP2PConfig returns a default configuration for the peer-to-peer layer
 func DefaultP2PConfig() *P2PConfig {
 	return &P2PConfig{
@@ -704,12 +614,11 @@ func DefaultP2PConfig() *P2PConfig {
 		MaxNumInboundPeers:           40,
 		MaxNumOutboundPeers:          10,
 		PersistentPeersMaxDialPeriod: 0 * time.Second,
-		FlushThrottleTimeout:         10 * time.Millisecond,
+		FlushThrottleTimeout:         100 * time.Millisecond,
 		MaxPacketMsgPayloadSize:      1024,    // 1 kB
 		SendRate:                     5120000, // 5 mB/s
 		RecvRate:                     5120000, // 5 mB/s
 		PexReactor:                   true,
-		LibP2PConfig:                 DefaultLibP2PConfig(),
 		SeedMode:                     false,
 		AllowDuplicateIP:             false,
 		HandshakeTimeout:             20 * time.Second,
@@ -724,6 +633,7 @@ func DefaultP2PConfig() *P2PConfig {
 func TestP2PConfig() *P2PConfig {
 	cfg := DefaultP2PConfig()
 	cfg.ListenAddress = "tcp://127.0.0.1:36656"
+	cfg.FlushThrottleTimeout = 10 * time.Millisecond
 	cfg.AllowDuplicateIP = true
 	return cfg
 }
@@ -737,158 +647,26 @@ func (cfg *P2PConfig) AddrBookFile() string {
 // returns an error if any check fails.
 func (cfg *P2PConfig) ValidateBasic() error {
 	if cfg.MaxNumInboundPeers < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_num_inbound_peers"}
+		return errors.New("max_num_inbound_peers can't be negative")
 	}
 	if cfg.MaxNumOutboundPeers < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_num_outbound_peers"}
+		return errors.New("max_num_outbound_peers can't be negative")
 	}
 	if cfg.FlushThrottleTimeout < 0 {
-		return cmterrors.ErrNegativeField{Field: "flush_throttle_timeout"}
+		return errors.New("flush_throttle_timeout can't be negative")
 	}
 	if cfg.PersistentPeersMaxDialPeriod < 0 {
-		return cmterrors.ErrNegativeField{Field: "persistent_peers_max_dial_period"}
+		return errors.New("persistent_peers_max_dial_period can't be negative")
 	}
 	if cfg.MaxPacketMsgPayloadSize < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_packet_msg_payload_size"}
+		return errors.New("max_packet_msg_payload_size can't be negative")
 	}
 	if cfg.SendRate < 0 {
-		return cmterrors.ErrNegativeField{Field: "send_rate"}
+		return errors.New("send_rate can't be negative")
 	}
 	if cfg.RecvRate < 0 {
-		return cmterrors.ErrNegativeField{Field: "recv_rate"}
+		return errors.New("recv_rate can't be negative")
 	}
-	if cfg.LibP2PEnabled() {
-		return cfg.LibP2PConfig.ValidateBasic()
-	}
-
-	return nil
-}
-
-func (cfg *P2PConfig) LibP2PEnabled() bool {
-	return cfg.LibP2PConfig.Enabled
-}
-
-func DefaultLibP2PConfig() LibP2PConfig {
-	return LibP2PConfig{
-		Enabled:        false,
-		BootstrapPeers: []LibP2PBootstrapPeer{},
-		Scaler:         DefaultLibP2PScaler(),
-		Limits:         DefaultLibP2PLimits(),
-	}
-}
-
-func (cfg *LibP2PConfig) ValidateBasic() error {
-	key := func(msg string, args ...any) string {
-		return fmt.Sprintf("p2p.libp2p.%s", fmt.Sprintf(msg, args...))
-	}
-
-	// 1. validate bootstrap peers
-	for i, bp := range cfg.BootstrapPeers {
-		if bp.Host == "" {
-			return cmterrors.ErrRequiredField{Field: key("bootstrap_peers.%d.host", i)}
-		}
-		if bp.ID == "" {
-			return cmterrors.ErrRequiredField{Field: key("bootstrap_peers.%d.id", i)}
-		}
-	}
-
-	// 2. validate scaler
-	if err := cfg.Scaler.ValidateBasic(); err != nil {
-		return err
-	}
-
-	// 3. validate limits
-	if err := cfg.Limits.ValidateBasic(); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func DefaultLibP2PScaler() LibP2PScaler {
-	return LibP2PScaler{
-		MinWorkers:       4,
-		MaxWorkers:       32,
-		ThresholdLatency: 100 * time.Millisecond,
-		Overrides: []LibP2PScalerOverride{
-			{
-				Reactor:          "MEMPOOL",
-				MinWorkers:       8,
-				MaxWorkers:       512,
-				ThresholdLatency: 500 * time.Millisecond,
-			},
-		},
-	}
-}
-
-func (s *LibP2PScaler) ValidateBasic() error {
-	key := func(msg string, args ...any) string {
-		return fmt.Sprintf("p2p.libp2p.scaler.%s", fmt.Sprintf(msg, args...))
-	}
-
-	switch {
-	case s.MinWorkers < 0:
-		return cmterrors.ErrNegativeField{Field: key("min_workers")}
-	case s.MaxWorkers < 0:
-		return cmterrors.ErrNegativeField{Field: key("max_workers")}
-	case s.MinWorkers > s.MaxWorkers:
-		return cmterrors.ErrInvalidField{
-			Field:  key("min_workers"),
-			Reason: "must be less than max_workers",
-		}
-	case s.ThresholdLatency < 0:
-		return cmterrors.ErrNegativeField{Field: key("threshold_latency")}
-	case len(s.Overrides) > 0:
-		for i, item := range s.Overrides {
-			switch {
-			case item.Reactor == "":
-				return cmterrors.ErrRequiredField{Field: key("overrides.%d.reactor", i)}
-			case item.MinWorkers < 0:
-				return cmterrors.ErrNegativeField{Field: key("overrides.%d.min_workers", i)}
-			case item.MaxWorkers < 0:
-				return cmterrors.ErrNegativeField{Field: key("overrides.%d.max_workers", i)}
-			case item.MinWorkers > item.MaxWorkers:
-				return cmterrors.ErrInvalidField{
-					Field:  key("overrides.%d.min_workers", i),
-					Reason: "must be less than max_workers",
-				}
-			case item.ThresholdLatency < 0:
-				return cmterrors.ErrNegativeField{Field: key("overrides.%d.threshold_latency", i)}
-			}
-		}
-	}
-
-	return nil
-}
-
-func DefaultLibP2PLimits() LibP2PLimits {
-	return LibP2PLimits{
-		Mode:           LibP2PLimitsModeDefault,
-		MaxPeerStreams: 0,
-		MaxPeers:       0,
-	}
-}
-
-func (l *LibP2PLimits) ValidateBasic() error {
-	key := func(msg string, args ...any) string {
-		return fmt.Sprintf("p2p.libp2p.limits.%s", fmt.Sprintf(msg, args...))
-	}
-
-	switch {
-	case l.Mode == "":
-		return cmterrors.ErrRequiredField{Field: key("mode")}
-	case l.Mode != LibP2PLimitsModeDisabled && l.Mode != LibP2PLimitsModeDefault && l.Mode != LibP2PLimitsModeCustom:
-		return cmterrors.ErrInvalidField{Field: key("mode"), Reason: "must be one of: disabled, default, custom"}
-	case l.MaxPeers < 0:
-		return cmterrors.ErrNegativeField{Field: key("max_peers")}
-	case l.MaxPeerStreams < 0:
-		return cmterrors.ErrNegativeField{Field: key("max_peer_streams")}
-	case l.Mode == LibP2PLimitsModeCustom && l.MaxPeers == 0:
-		return cmterrors.ErrRequiredField{Field: key("max_peers")}
-	case l.Mode == LibP2PLimitsModeCustom && l.MaxPeerStreams == 0:
-		return cmterrors.ErrRequiredField{Field: key("max_peer_streams")}
-	}
-
 	return nil
 }
 
@@ -930,7 +708,6 @@ type MempoolConfig struct {
 	//  - "nop"   : nop-mempool (short for no operation; the ABCI app is
 	//  responsible for storing, disseminating and proposing txs).
 	//  "create_empty_blocks=false" is not supported.
-	//  - "app"   : app-side mempool (the ABCI app is responsible for mempool, comet only broadcasts txs).
 	Type string `mapstructure:"type"`
 	// RootDir is the root directory for all data. This should be configured via
 	// the $CMTHOME env variable or --home cmd flag rather than overriding this
@@ -942,16 +719,6 @@ type MempoolConfig struct {
 	// mempool may become invalid. If this does not apply to your application,
 	// you can disable rechecking.
 	Recheck bool `mapstructure:"recheck"`
-	// RecheckTimeout is the time the application has during the rechecking process
-	// to return CheckTx responses, once all requests have been sent. Responses that
-	// arrive after the timeout expires are discarded. It only applies to
-	// non-local ABCI clients and when recheck is enabled.
-	//
-	// The ideal value will strongly depend on the application. It could roughly be estimated as the
-	// average size of the mempool multiplied by the average time it takes the application to validate one
-	// transaction. We consider that the ABCI application runs in the same location as the CometBFT binary
-	// so that the recheck duration is not affected by network delays when making requests and receiving responses.
-	RecheckTimeout time.Duration `mapstructure:"recheck_timeout"`
 	// Broadcast (default: true) defines whether the mempool should relay
 	// transactions to other peers. Setting this to false will stop the mempool
 	// from relaying transactions to other peers until they are included in a
@@ -997,26 +764,30 @@ type MempoolConfig struct {
 	ExperimentalMaxGossipConnectionsToPersistentPeers    int `mapstructure:"experimental_max_gossip_connections_to_persistent_peers"`
 	ExperimentalMaxGossipConnectionsToNonPersistentPeers int `mapstructure:"experimental_max_gossip_connections_to_non_persistent_peers"`
 
-	// App mempool only: size of LRU cache for seen transactions (deduplication).
-	SeenCacheSize int `mapstructure:"seen_cache_size"`
-	// App mempool only: max bytes passed to ReapTxs (0 = no limit).
-	ReapMaxBytes uint64 `mapstructure:"reap_max_bytes"`
-	// App mempool only: max gas passed to ReapTxs (0 = no limit).
-	ReapMaxGas uint64 `mapstructure:"reap_max_gas"`
-	// App mempool only: interval between ReapTxs calls when streaming txs from app.
-	ReapInterval time.Duration `mapstructure:"reap_interval"`
-	// App mempool only: delay after which a tx is forgotten for ABCI.CheckTx
-	CheckTxRetryDelay time.Duration `mapstructure:"check_tx_retry_delay"`
+	// TTLDuration, if non-zero, defines the maximum amount of time a transaction
+	// can exist for in the mempool.
+	//
+	// Note, if TTLNumBlocks is also defined, a transaction will be removed if it
+	// has existed in the mempool at least TTLNumBlocks number of blocks or if it's
+	// insertion time into the mempool is beyond TTLDuration.
+	TTLDuration time.Duration `mapstructure:"ttl-duration"`
+
+	// TTLNumBlocks, if non-zero, defines the maximum number of blocks a transaction
+	// can exist for in the mempool.
+	//
+	// Note, if TTLDuration is also defined, a transaction will be removed if it
+	// has existed in the mempool at least TTLNumBlocks number of blocks or if
+	// it's insertion time into the mempool is beyond TTLDuration.
+	TTLNumBlocks int64 `mapstructure:"ttl-num-blocks"`
 }
 
 // DefaultMempoolConfig returns a default configuration for the CometBFT mempool
 func DefaultMempoolConfig() *MempoolConfig {
 	return &MempoolConfig{
-		Type:           MempoolTypeFlood,
-		Recheck:        true,
-		RecheckTimeout: 1000 * time.Millisecond,
-		Broadcast:      true,
-		WalPath:        "",
+		Type:      MempoolTypeFlood,
+		Recheck:   true,
+		Broadcast: true,
+		WalPath:   "",
 		// Each signature verification takes .5ms, Size reduced until we implement
 		// ABCI Recheck
 		Size:        5000,
@@ -1025,12 +796,8 @@ func DefaultMempoolConfig() *MempoolConfig {
 		MaxTxBytes:  1024 * 1024, // 1MB
 		ExperimentalMaxGossipConnectionsToNonPersistentPeers: 0,
 		ExperimentalMaxGossipConnectionsToPersistentPeers:    0,
-		// App mempool defaults
-		SeenCacheSize:     100_000,
-		ReapMaxBytes:      0,
-		ReapMaxGas:        0,
-		ReapInterval:      500 * time.Millisecond,
-		CheckTxRetryDelay: 5 * time.Second,
+		// Note this is true to avoid re-processing invalid order transactions more than once.
+		KeepInvalidTxsInCache: true,
 	}
 }
 
@@ -1038,7 +805,6 @@ func DefaultMempoolConfig() *MempoolConfig {
 func TestMempoolConfig() *MempoolConfig {
 	cfg := DefaultMempoolConfig()
 	cfg.CacheSize = 1000
-	cfg.SeenCacheSize = 1000
 	return cfg
 }
 
@@ -1056,37 +822,28 @@ func (cfg *MempoolConfig) WalEnabled() bool {
 // returns an error if any check fails.
 func (cfg *MempoolConfig) ValidateBasic() error {
 	switch cfg.Type {
-	case MempoolTypeFlood, MempoolTypeApp, MempoolTypeNop:
+	case MempoolTypeFlood, MempoolTypeNop:
 	case "": // allow empty string to be backwards compatible
 	default:
 		return fmt.Errorf("unknown mempool type: %q", cfg.Type)
 	}
 	if cfg.Size < 0 {
-		return cmterrors.ErrNegativeField{Field: "size"}
+		return errors.New("size can't be negative")
 	}
 	if cfg.MaxTxsBytes < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_txs_bytes"}
+		return errors.New("max_txs_bytes can't be negative")
 	}
 	if cfg.CacheSize < 0 {
-		return cmterrors.ErrNegativeField{Field: "cache_size"}
+		return errors.New("cache_size can't be negative")
 	}
 	if cfg.MaxTxBytes < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_tx_bytes"}
+		return errors.New("max_tx_bytes can't be negative")
 	}
 	if cfg.ExperimentalMaxGossipConnectionsToPersistentPeers < 0 {
 		return errors.New("experimental_max_gossip_connections_to_persistent_peers can't be negative")
 	}
 	if cfg.ExperimentalMaxGossipConnectionsToNonPersistentPeers < 0 {
 		return errors.New("experimental_max_gossip_connections_to_non_persistent_peers can't be negative")
-	}
-	// App mempool validation
-	if cfg.Type == MempoolTypeApp {
-		if cfg.SeenCacheSize < 0 {
-			return cmterrors.ErrNegativeField{Field: "seen_cache_size"}
-		}
-		if cfg.ReapInterval <= 0 {
-			return errors.New("reap_interval must be positive when mempool type is \"app\"")
-		}
 	}
 	return nil
 }
@@ -1105,7 +862,6 @@ type StateSyncConfig struct {
 	DiscoveryTime       time.Duration `mapstructure:"discovery_time"`
 	ChunkRequestTimeout time.Duration `mapstructure:"chunk_request_timeout"`
 	ChunkFetchers       int32         `mapstructure:"chunk_fetchers"`
-	MaxSnapshotChunks   uint32        `mapstructure:"max_snapshot_chunks"`
 }
 
 func (cfg *StateSyncConfig) TrustHashBytes() []byte {
@@ -1124,7 +880,6 @@ func DefaultStateSyncConfig() *StateSyncConfig {
 		DiscoveryTime:       15 * time.Second,
 		ChunkRequestTimeout: 10 * time.Second,
 		ChunkFetchers:       4,
-		MaxSnapshotChunks:   100000,
 	}
 }
 
@@ -1137,33 +892,33 @@ func TestStateSyncConfig() *StateSyncConfig {
 func (cfg *StateSyncConfig) ValidateBasic() error {
 	if cfg.Enable {
 		if len(cfg.RPCServers) == 0 {
-			return cmterrors.ErrRequiredField{Field: "rpc_servers"}
+			return errors.New("rpc_servers is required")
 		}
 
 		if len(cfg.RPCServers) < 2 {
-			return ErrNotEnoughRPCServers
+			return errors.New("at least two rpc_servers entries is required")
 		}
 
 		for _, server := range cfg.RPCServers {
 			if len(server) == 0 {
-				return ErrEmptyRPCServerEntry
+				return errors.New("found empty rpc_servers entry")
 			}
 		}
 
 		if cfg.DiscoveryTime != 0 && cfg.DiscoveryTime < 5*time.Second {
-			return ErrInsufficientDiscoveryTime
+			return errors.New("discovery time must be 0s or greater than five seconds")
 		}
 
 		if cfg.TrustPeriod <= 0 {
-			return cmterrors.ErrRequiredField{Field: "trusted_period"}
+			return errors.New("trusted_period is required")
 		}
 
 		if cfg.TrustHeight <= 0 {
-			return cmterrors.ErrRequiredField{Field: "trusted_height"}
+			return errors.New("trusted_height is required")
 		}
 
 		if len(cfg.TrustHash) == 0 {
-			return cmterrors.ErrRequiredField{Field: "trusted_hash"}
+			return errors.New("trusted_hash is required")
 		}
 
 		_, err := hex.DecodeString(cfg.TrustHash)
@@ -1172,15 +927,11 @@ func (cfg *StateSyncConfig) ValidateBasic() error {
 		}
 
 		if cfg.ChunkRequestTimeout < 5*time.Second {
-			return ErrInsufficientChunkRequestTimeout
+			return errors.New("chunk_request_timeout must be at least 5 seconds")
 		}
 
 		if cfg.ChunkFetchers <= 0 {
-			return cmterrors.ErrRequiredField{Field: "chunk_fetchers"}
-		}
-
-		if cfg.MaxSnapshotChunks == 0 {
-			return cmterrors.ErrRequiredField{Field: "max_snapshot_chunks"}
+			return errors.New("chunk_fetchers is required")
 		}
 	}
 
@@ -1190,17 +941,15 @@ func (cfg *StateSyncConfig) ValidateBasic() error {
 //-----------------------------------------------------------------------------
 // BlockSyncConfig
 
-// BlockSyncConfig defines the configuration for the CometBFT block sync service
+// BlockSyncConfig (formerly known as FastSync) defines the configuration for the CometBFT block sync service
 type BlockSyncConfig struct {
-	Version      string `mapstructure:"version"`
-	AdaptiveSync bool   `mapstructure:"adaptive_sync"`
+	Version string `mapstructure:"version"`
 }
 
 // DefaultBlockSyncConfig returns a default configuration for the block sync service
 func DefaultBlockSyncConfig() *BlockSyncConfig {
 	return &BlockSyncConfig{
-		Version:      "v0",
-		AdaptiveSync: false,
+		Version: "v0",
 	}
 }
 
@@ -1212,12 +961,12 @@ func TestBlockSyncConfig() *BlockSyncConfig {
 // ValidateBasic performs basic validation.
 func (cfg *BlockSyncConfig) ValidateBasic() error {
 	switch cfg.Version {
-	case v0:
+	case "v0":
 		return nil
-	case v1, v2:
-		return ErrDeprecatedBlocksyncVersion{Version: cfg.Version, Allowed: []string{v0}}
+	case "v1", "v2":
+		return fmt.Errorf("blocksync version %s has been deprecated. Please use v0 instead", cfg.Version)
 	default:
-		return ErrUnknownBlocksyncVersion{cfg.Version}
+		return fmt.Errorf("unknown blocksync version %s", cfg.Version)
 	}
 }
 
@@ -1261,9 +1010,6 @@ type ConsensusConfig struct {
 	PeerQueryMaj23SleepDuration time.Duration `mapstructure:"peer_query_maj23_sleep_duration"`
 
 	DoubleSignCheckHeight int64 `mapstructure:"double_sign_check_height"`
-
-	// BlockTimeTolerance is the maximum allowed difference between the proposed block time and wall-clock time.
-	BlockTimeTolerance time.Duration `mapstructure:"block_time_tolerance"`
 }
 
 // DefaultConsensusConfig returns a default configuration for the consensus service
@@ -1283,7 +1029,6 @@ func DefaultConsensusConfig() *ConsensusConfig {
 		PeerGossipSleepDuration:     100 * time.Millisecond,
 		PeerQueryMaj23SleepDuration: 2000 * time.Millisecond,
 		DoubleSignCheckHeight:       int64(0),
-		BlockTimeTolerance:          60 * time.Second,
 	}
 }
 
@@ -1354,40 +1099,37 @@ func (cfg *ConsensusConfig) SetWalFile(walFile string) {
 // returns an error if any check fails.
 func (cfg *ConsensusConfig) ValidateBasic() error {
 	if cfg.TimeoutPropose < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_propose"}
+		return errors.New("timeout_propose can't be negative")
 	}
 	if cfg.TimeoutProposeDelta < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_propose_delta"}
+		return errors.New("timeout_propose_delta can't be negative")
 	}
 	if cfg.TimeoutPrevote < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_prevote"}
+		return errors.New("timeout_prevote can't be negative")
 	}
 	if cfg.TimeoutPrevoteDelta < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_prevote_delta"}
+		return errors.New("timeout_prevote_delta can't be negative")
 	}
 	if cfg.TimeoutPrecommit < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_precommit"}
+		return errors.New("timeout_precommit can't be negative")
 	}
 	if cfg.TimeoutPrecommitDelta < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_precommit_delta"}
+		return errors.New("timeout_precommit_delta can't be negative")
 	}
 	if cfg.TimeoutCommit < 0 {
-		return cmterrors.ErrNegativeField{Field: "timeout_commit"}
+		return errors.New("timeout_commit can't be negative")
 	}
 	if cfg.CreateEmptyBlocksInterval < 0 {
-		return cmterrors.ErrNegativeField{Field: "create_empty_blocks_interval"}
+		return errors.New("create_empty_blocks_interval can't be negative")
 	}
 	if cfg.PeerGossipSleepDuration < 0 {
-		return cmterrors.ErrNegativeField{Field: "peer_gossip_sleep_duration"}
+		return errors.New("peer_gossip_sleep_duration can't be negative")
 	}
 	if cfg.PeerQueryMaj23SleepDuration < 0 {
-		return cmterrors.ErrNegativeField{Field: "peer_query_maj23_sleep_duration"}
+		return errors.New("peer_query_maj23_sleep_duration can't be negative")
 	}
 	if cfg.DoubleSignCheckHeight < 0 {
-		return cmterrors.ErrNegativeField{Field: "double_sign_check_height"}
-	}
-	if cfg.BlockTimeTolerance <= 0 {
-		return errors.New("block_time_tolerance must be positive")
+		return errors.New("double_sign_check_height can't be negative")
 	}
 	return nil
 }
@@ -1504,7 +1246,7 @@ func TestInstrumentationConfig() *InstrumentationConfig {
 // returns an error if any check fails.
 func (cfg *InstrumentationConfig) ValidateBasic() error {
 	if cfg.MaxOpenConnections < 0 {
-		return cmterrors.ErrNegativeField{Field: "max_open_connections"}
+		return errors.New("max_open_connections can't be negative")
 	}
 	return nil
 }

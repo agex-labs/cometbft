@@ -73,6 +73,7 @@ func newSyncer(
 	stateProvider StateProvider,
 	tempDir string,
 ) *syncer {
+
 	return &syncer{
 		logger:        logger,
 		stateProvider: stateProvider,
@@ -136,12 +137,6 @@ func (s *syncer) AddPeer(peer p2p.Peer) {
 func (s *syncer) RemovePeer(peer p2p.Peer) {
 	s.logger.Debug("Removing peer from sync", "peer", peer.ID())
 	s.snapshots.RemovePeer(peer.ID())
-}
-
-// RejectPeer rejects a peer from the pool.
-func (s *syncer) RejectPeer(peer p2p.Peer) {
-	s.logger.Debug("Rejecting peer from sync", "peer", peer.ID())
-	s.snapshots.RejectPeer(peer.ID())
 }
 
 // SyncAny tries to sync any of the snapshots in the snapshot pool, waiting to discover further
@@ -263,7 +258,7 @@ func (s *syncer) Sync(snapshot *snapshot, chunks *chunkQueue) (sm.State, *types.
 	appHash, err := s.stateProvider.AppHash(hctx, snapshot.Height)
 	if err != nil {
 		s.logger.Info("failed to fetch and verify app hash", "err", err)
-		if errors.Is(err, light.ErrNoWitnesses) {
+		if err == light.ErrNoWitnesses {
 			return sm.State{}, nil, err
 		}
 		return sm.State{}, nil, errRejectSnapshot
@@ -290,7 +285,7 @@ func (s *syncer) Sync(snapshot *snapshot, chunks *chunkQueue) (sm.State, *types.
 	state, err := s.stateProvider.State(pctx, snapshot.Height)
 	if err != nil {
 		s.logger.Info("failed to fetch and verify CometBFT state", "err", err)
-		if errors.Is(err, light.ErrNoWitnesses) {
+		if err == light.ErrNoWitnesses {
 			return sm.State{}, nil, err
 		}
 		return sm.State{}, nil, errRejectSnapshot
@@ -298,7 +293,7 @@ func (s *syncer) Sync(snapshot *snapshot, chunks *chunkQueue) (sm.State, *types.
 	commit, err := s.stateProvider.Commit(pctx, snapshot.Height)
 	if err != nil {
 		s.logger.Info("failed to fetch and verify commit", "err", err)
-		if errors.Is(err, light.ErrNoWitnesses) {
+		if err == light.ErrNoWitnesses {
 			return sm.State{}, nil, err
 		}
 		return sm.State{}, nil, errRejectSnapshot
@@ -363,7 +358,7 @@ func (s *syncer) offerSnapshot(snapshot *snapshot) error {
 func (s *syncer) applyChunks(chunks *chunkQueue) error {
 	for {
 		chunk, err := chunks.Next()
-		if errors.Is(err, errDone) {
+		if err == errDone {
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("failed to fetch chunk: %w", err)
@@ -496,7 +491,7 @@ func (s *syncer) verifyApp(snapshot *snapshot, appVersion uint64) error {
 	// sanity check that the app version in the block matches the application's own record
 	// of its version
 	if resp.AppVersion != appVersion {
-		// An error here most likely means that the app hasn't implemented state sync
+		// An error here most likely means that the app hasn't inplemented state sync
 		// or the Info call correctly
 		return fmt.Errorf("app version mismatch. Expected: %d, got: %d",
 			appVersion, resp.AppVersion)

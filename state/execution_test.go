@@ -36,7 +36,7 @@ import (
 
 var (
 	chainID             = "execution_chain"
-	testPartSize uint32 = types.BlockPartSizeBytes
+	testPartSize uint32 = 65536
 )
 
 func TestApplyBlock(t *testing.T) {
@@ -67,8 +67,7 @@ func TestApplyBlock(t *testing.T) {
 	blockExec := sm.NewBlockExecutor(stateStore, log.TestingLogger(), proxyApp.Consensus(),
 		mp, sm.EmptyEvidencePool{}, blockStore)
 
-	block, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
+	block := makeBlock(state, 1, new(types.Commit))
 	bps, err := block.MakePartSet(testPartSize)
 	require.NoError(t, err)
 	blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: bps.Header()}
@@ -142,8 +141,7 @@ func TestFinalizeBlockDecidedLastCommit(t *testing.T) {
 			}
 
 			// block for height 2
-			block, err := makeBlock(state, 2, lastCommit.ToCommit())
-			require.NoError(t, err)
+			block := makeBlock(state, 2, lastCommit.ToCommit())
 			bps, err := block.MakePartSet(testPartSize)
 			require.NoError(t, err)
 			blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: bps.Header()}
@@ -223,8 +221,7 @@ func TestFinalizeBlockValidators(t *testing.T) {
 		}
 
 		// block for height 2
-		block, err := makeBlock(state, 2, lastCommit.ToCommit())
-		require.NoError(t, err)
+		block := makeBlock(state, 2, lastCommit.ToCommit())
 
 		_, err = sm.ExecCommitBlock(proxyApp.Consensus(), block, log.TestingLogger(), stateStore, 1)
 		require.NoError(t, err, tc.desc)
@@ -298,8 +295,7 @@ func TestFinalizeBlockMisbehavior(t *testing.T) {
 						BlockIDFlag:      types.BlockIDFlagNil,
 						ValidatorAddress: crypto.AddressHash([]byte("validator_address")),
 						Timestamp:        defaultEvidenceTime,
-						Signature:        crypto.CRandBytes(types.MaxSignatureSize),
-					}},
+						Signature:        crypto.CRandBytes(types.MaxSignatureSize)}},
 				},
 			},
 			ValidatorSet: state.Validators,
@@ -350,10 +346,9 @@ func TestFinalizeBlockMisbehavior(t *testing.T) {
 	blockExec := sm.NewBlockExecutor(stateStore, log.TestingLogger(), proxyApp.Consensus(),
 		mp, evpool, blockStore)
 
-	block, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
+	block := makeBlock(state, 1, new(types.Commit))
 	block.Evidence = types.EvidenceData{Evidence: ev}
-	block.EvidenceHash = block.Evidence.Hash()
+	block.Header.EvidenceHash = block.Evidence.Hash()
 	bps, err := block.MakePartSet(testPartSize)
 	require.NoError(t, err)
 
@@ -398,8 +393,7 @@ func TestProcessProposal(t *testing.T) {
 		blockStore,
 	)
 
-	block0, err := makeBlock(state, height-1, new(types.Commit))
-	require.NoError(t, err)
+	block0 := makeBlock(state, height-1, new(types.Commit))
 	lastCommitSig := []types.CommitSig{}
 	partSet, err := block0.MakePartSet(types.BlockPartSizeBytes)
 	require.NoError(t, err)
@@ -409,7 +403,7 @@ func TestProcessProposal(t *testing.T) {
 		pk, err := privVal.GetPubKey()
 		require.NoError(t, err)
 		idx, _ := state.Validators.GetByAddress(pk.Address())
-		vote := types.MakeVoteNoError(t, privVal, block0.ChainID, idx, height-1, 0, 2, blockID, time.Now())
+		vote := types.MakeVoteNoError(t, privVal, block0.Header.ChainID, idx, height-1, 0, 2, blockID, time.Now())
 		addr := pk.Address()
 		voteInfos = append(voteInfos,
 			abci.VoteInfo{
@@ -422,19 +416,18 @@ func TestProcessProposal(t *testing.T) {
 		lastCommitSig = append(lastCommitSig, vote.CommitSig())
 	}
 
-	block1, err := makeBlock(state, height, &types.Commit{
+	block1 := makeBlock(state, height, &types.Commit{
 		Height:     height - 1,
 		Signatures: lastCommitSig,
 	})
-	require.NoError(t, err)
 
 	block1.Txs = txs
 
 	expectedRpp := &abci.RequestProcessProposal{
 		Txs:         block1.Txs.ToSliceOfBytes(),
 		Hash:        block1.Hash(),
-		Height:      block1.Height,
-		Time:        block1.Time,
+		Height:      block1.Header.Height,
+		Time:        block1.Header.Time,
 		Misbehavior: block1.Evidence.Evidence.ToABCI(),
 		ProposedLastCommit: abci.CommitInfo{
 			Round: 0,
@@ -496,7 +489,7 @@ func TestValidateValidatorUpdates(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			err := sm.ValidateValidatorUpdates(tc.abciUpdates, tc.validatorParams)
 			if tc.shouldErr {
@@ -559,7 +552,7 @@ func TestUpdateValidators(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			updates, err := types.PB2TM.ValidatorUpdates(tc.abciUpdates)
 			assert.NoError(t, err)
@@ -631,8 +624,7 @@ func TestFinalizeBlockValidatorUpdates(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	block, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
+	block := makeBlock(state, 1, new(types.Commit))
 	bps, err := block.MakePartSet(testPartSize)
 	require.NoError(t, err)
 	blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: bps.Header()}
@@ -684,18 +676,23 @@ func TestFinalizeBlockValidatorUpdatesResultingInEmptySet(t *testing.T) {
 	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
 		DiscardABCIResponses: false,
 	})
+	// aGeX fork: Apply block should lock/unlock the mempool.
+	mp := &mpmocks.Mempool{}
+	mp.On("Lock").Return()
+	mp.On("Unlock").Return()
+	mp.On("FlushAppConn", mock.Anything).Return(nil)
+
 	blockStore := store.NewBlockStore(dbm.NewMemDB())
 	blockExec := sm.NewBlockExecutor(
 		stateStore,
 		log.TestingLogger(),
 		proxyApp.Consensus(),
-		new(mpmocks.Mempool),
+		mp,
 		sm.EmptyEvidencePool{},
 		blockStore,
 	)
 
-	block, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
+	block := makeBlock(state, 1, new(types.Commit))
 	bps, err := block.MakePartSet(testPartSize)
 	require.NoError(t, err)
 	blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: bps.Header()}
@@ -714,7 +711,8 @@ func TestFinalizeBlockValidatorUpdatesResultingInEmptySet(t *testing.T) {
 
 func TestEmptyPrepareProposal(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	app := &abci.BaseApplication{}
 	cc := proxy.NewLocalClientCreator(app)
@@ -760,7 +758,8 @@ func TestEmptyPrepareProposal(t *testing.T) {
 // the prepare proposal response are included in the block.
 func TestPrepareProposalTxsAllIncluded(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	state, stateDB, privVals := makeState(1, height)
 	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
@@ -799,7 +798,7 @@ func TestPrepareProposalTxsAllIncluded(t *testing.T) {
 	block, err := blockExec.CreateProposalBlock(ctx, height, state, commit, pa)
 	require.NoError(t, err)
 
-	for i, tx := range block.Txs {
+	for i, tx := range block.Data.Txs {
 		require.Equal(t, txs[i], tx)
 	}
 
@@ -810,7 +809,8 @@ func TestPrepareProposalTxsAllIncluded(t *testing.T) {
 // in the order matching the order they are returned from PrepareProposal.
 func TestPrepareProposalReorderTxs(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	state, stateDB, privVals := makeState(1, height)
 	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
@@ -852,7 +852,7 @@ func TestPrepareProposalReorderTxs(t *testing.T) {
 	require.NoError(t, err)
 	block, err := blockExec.CreateProposalBlock(ctx, height, state, commit, pa)
 	require.NoError(t, err)
-	for i, tx := range block.Txs {
+	for i, tx := range block.Data.Txs {
 		require.Equal(t, txs[i], tx)
 	}
 
@@ -863,7 +863,8 @@ func TestPrepareProposalReorderTxs(t *testing.T) {
 // an error if the ResponsePrepareProposal returned from the application is invalid.
 func TestPrepareProposalErrorOnTooManyTxs(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	state, stateDB, privVals := makeState(1, height)
 	// limit max block size
@@ -917,7 +918,8 @@ func TestPrepareProposalErrorOnTooManyTxs(t *testing.T) {
 // its size and will go beyond the limit upon serialization.
 func TestPrepareProposalCountSerializationOverhead(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	state, stateDB, privVals := makeState(1, height)
 	// limit max block size
@@ -972,7 +974,8 @@ func TestPrepareProposalCountSerializationOverhead(t *testing.T) {
 // upon calling PrepareProposal on it.
 func TestPrepareProposalErrorOnPrepareProposalError(t *testing.T) {
 	const height = 2
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	state, stateDB, privVals := makeState(1, height)
 	stateStore := sm.NewStore(stateDB, sm.StoreOptions{
@@ -1034,31 +1037,32 @@ func TestCreateProposalAbsentVoteExtensions(t *testing.T) {
 	}{
 		{
 			name:                  "missing extension data on first required height",
-			height:                3,
-			extensionEnableHeight: 2,
+			height:                2,
+			extensionEnableHeight: 1,
 			expectPanic:           true,
 		},
 		{
 			name:                  "missing extension during before required height",
-			height:                3,
-			extensionEnableHeight: 3,
+			height:                2,
+			extensionEnableHeight: 2,
 			expectPanic:           false,
 		},
 		{
 			name:                  "missing extension data and not required",
-			height:                3,
+			height:                2,
 			extensionEnableHeight: 0,
 			expectPanic:           false,
 		},
 		{
 			name:                  "missing extension data and required in two heights",
-			height:                3,
-			extensionEnableHeight: 4,
+			height:                2,
+			extensionEnableHeight: 3,
 			expectPanic:           false,
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ctx := t.Context()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			app := abcimocks.NewApplication(t)
 			if !testCase.expectPanic {
@@ -1096,8 +1100,7 @@ func TestCreateProposalAbsentVoteExtensions(t *testing.T) {
 				sm.EmptyEvidencePool{},
 				blockStore,
 			)
-			block, err := makeBlock(state, testCase.height, new(types.Commit))
-			require.NoError(t, err)
+			block := makeBlock(state, testCase.height, new(types.Commit))
 
 			bps, err := block.MakePartSet(testPartSize)
 			require.NoError(t, err)
@@ -1107,8 +1110,7 @@ func TestCreateProposalAbsentVoteExtensions(t *testing.T) {
 			stripSignatures(lastCommit)
 			if testCase.expectPanic {
 				require.Panics(t, func() {
-					_, err := blockExec.CreateProposalBlock(ctx, testCase.height, state, lastCommit, pa)
-					require.NoError(t, err)
+					blockExec.CreateProposalBlock(ctx, testCase.height, state, lastCommit, pa) //nolint:errcheck
 				})
 			} else {
 				_, err = blockExec.CreateProposalBlock(ctx, testCase.height, state, lastCommit, pa)
@@ -1116,106 +1118,6 @@ func TestCreateProposalAbsentVoteExtensions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func newCachedBlockExec(t *testing.T, stateDB dbm.DB) *sm.BlockExecutor {
-	t.Helper()
-	app := &testApp{}
-	cc := proxy.NewLocalClientCreator(app)
-
-	proxyApp := proxy.NewAppConns(cc, proxy.NopMetrics())
-	require.NoError(t, proxyApp.Start())
-	t.Cleanup(func() { _ = proxyApp.Stop() })
-
-	stateStore := sm.NewStore(stateDB, sm.StoreOptions{DiscardABCIResponses: false})
-
-	mp := &mpmocks.Mempool{}
-	mp.On("Lock").Return()
-	mp.On("Unlock").Return()
-	mp.On("FlushAppConn", mock.Anything).Return(nil)
-	mp.On("Update",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-	).Return(nil)
-
-	return sm.NewBlockExecutor(
-		stateStore,
-		log.TestingLogger(),
-		proxyApp.Consensus(),
-		mp,
-		sm.EmptyEvidencePool{},
-		store.NewBlockStore(dbm.NewMemDB()),
-	)
-}
-
-func TestLastValidatedBlockCache(t *testing.T) {
-	// ARRANGE
-	// Given the state
-	state, stateDB, privVals := makeState(1, 1)
-	exec := newCachedBlockExec(t, stateDB)
-
-	// And nil last validated block
-	require.Nil(t, exec.GetLastValidatedBlock())
-
-	// Given first committed block
-	block1, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
-
-	// ACT #1: nil->block1
-	err = exec.ValidateBlock(state, block1)
-
-	// ASSERT #1
-	require.NoError(t, err)
-	require.Equal(t, block1, exec.GetLastValidatedBlock())
-
-	// ARRANGE #2
-	// Given state after first committed block
-	stateAfter1, _, lastCommit, err := makeAndCommitGoodBlock(
-		state,
-		1,
-		new(types.Commit),
-		state.NextValidators.Validators[0].Address,
-		exec,
-		privVals,
-		nil,
-	)
-	require.NoError(t, err)
-
-	// Given second committed block
-	block2, err := makeBlock(stateAfter1, 2, lastCommit.ToCommit())
-	require.NoError(t, err)
-
-	// ACT #2: block1->block2
-	err = exec.ValidateBlock(stateAfter1, block2)
-
-	// ASSERT
-	require.NoError(t, err)
-	require.Equal(t, block2, exec.GetLastValidatedBlock())
-
-	// ACT #3: block2->block1: noop
-	err = exec.ValidateBlock(state, block1)
-	require.NoError(t, err)
-
-	// not mutated!
-	require.Equal(t, block2, exec.GetLastValidatedBlock())
-}
-
-func TestValidateBlockCacheHeightAware(t *testing.T) {
-	state, stateDB, _ := makeState(1, 1)
-	exec := newCachedBlockExec(t, stateDB)
-
-	block1, err := makeBlock(state, 1, new(types.Commit))
-	require.NoError(t, err)
-
-	require.NoError(t, exec.ValidateBlock(state, block1))
-	require.Equal(t, block1, exec.GetLastValidatedBlock())
-
-	// Advance state past block1 without touching the cache.
-	staleState := state
-	staleState.LastBlockHeight = 1
-
-	// block1's hash is cached but its height is no longer valid for staleState.
-	err = exec.ValidateBlock(staleState, block1)
-	require.Error(t, err)
 }
 
 func stripSignatures(ec *types.ExtendedCommit) {
