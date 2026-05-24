@@ -2,15 +2,13 @@ syntax = "proto3";
 package agexcometbft.clob;
 
 import "gogoproto/gogo.proto";
-import "cosmos_proto/cosmos.proto";
 import "agexcometbft/clob/order.proto";
-import "agexcometbft/clob/matches.proto";
 
 // this line is used by starport scaffolding # proto/tx/import
 
 option go_package = "github.com/cometbft/cometbft/proto/agexcometbft/clob";
 
-// aGeX fork: This file is trimmed down to not include the service component since it requires the
+// AgEx fork: This file is trimmed down to not include the service component since it requires the
 // `option (cosmos.msg.v1.service) = true;` tag.
 
 // MsgPlaceOrder is a request type used for placing orders.

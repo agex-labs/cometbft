@@ -27,7 +27,7 @@ type CListMempool struct {
 	height   atomic.Int64 // the last block Update()'d to
 	txsBytes atomic.Int64 // total size of mempool, in bytes
 	// the last block timestamp Update()'d to. Note that we want to use a pointer here to ensure that each new assignment points to a different instance of the timestamp.
-	timestamp *time.Time
+	timestamp atomic.Pointer[time.Time]
 
 	// notify listeners (ie. consensus) when txs are available
 	notifiedTxsAvailable atomic.Bool
@@ -80,13 +80,13 @@ func NewCListMempool(
 		config:        cfg,
 		proxyAppConn:  proxyAppConn,
 		txs:           clist.New(),
-		timestamp:     &timestamp,
 		recheckCursor: nil,
 		recheckEnd:    nil,
 		logger:        log.NewNopLogger(),
 		metrics:       NopMetrics(),
 	}
 	mp.height.Store(height)
+	mp.timestamp.Store(&timestamp)
 
 	if cfg.CacheSize > 0 {
 		mp.cache = NewLRUTxCache(cfg.CacheSize)
@@ -417,9 +417,9 @@ func (mem *CListMempool) resCbFirstTime(
 			memTx := &mempoolTx{
 				height:    mem.height.Load(),
 				gasWanted: r.CheckTx.GasWanted,
+				timestamp: *mem.timestamp.Load(),
 				tx:        tx,
 			}
-			memTx.timestamp.Store(mem.timestamp)
 			memTx.addSender(txInfo.SenderID)
 			mem.addTx(memTx)
 			mem.logger.Debug(
@@ -632,7 +632,7 @@ func (mem *CListMempool) Update(
 	// Set height
 	mem.height.Store(height)
 	mem.notifiedTxsAvailable.Store(false)
-	mem.timestamp = &timestamp
+	mem.timestamp.Store(&timestamp)
 
 	if preCheck != nil {
 		mem.preCheck = preCheck

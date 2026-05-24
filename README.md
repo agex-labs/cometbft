@@ -1,4 +1,4 @@
-# AgEx Fork of CometBFT
+# AeEx Fork of CometBFT
 
 This is a lightweight fork of CometBFT. The current version of the forked code resides on the [default branch](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-branches#about-the-default-branch).
 
@@ -7,10 +7,10 @@ This is a lightweight fork of CometBFT. The current version of the forked code r
 1. Open a PR against the current default branch (i.e. `agex-fork-v0.38.2`).
 2. Get approval, and merge.
 3. After merging, update the `v4` repository's `go.mod`, and `go.sum` files with your merged `$COMMIT_HASH`.
-4. (In `agex-labs/agex`) `go mod edit -replace github.com/cometbft/cometbft=github.com/agex-labs/cometbft@$COMMIT_HASH`
-5. (In `agex-labs/agex`) `go mod tidy`
-6. (In `agex-labs/agex`) update package references in `mocks/Makefile`. See [here](https://github.com/agex-labs/agex/pull/848) for an example.
-7. Open a PR in `agex-labs/agex` to bump the version of the fork.
+4. (In `agexprotocol/agex`) `go mod edit -replace github.com/cometbft/cometbft=github.com/agex-labs/cometbft@$COMMIT_HASH`
+5. (In `agexprotocol/agex`) `go mod tidy`
+6. (In `agexprotocol/agex`) update package references in `mocks/Makefile`. See [here](https://github.com/agex-labs/agex/pull/848) for an example.
+7. Open a PR in `agexprotocol/agex` to bump the version of the fork.
 
 ## Fork maintenance
 
@@ -22,7 +22,7 @@ Note that this doesn't pull in upstream tags, so in order to do this follow thes
 
 ## AgEx Proto maintenance
 
-In order to support some of our custom functionality, we require some agex protobuf files to be copied into this repository. Currently, the source of truth for protos is in `agex-labs/agex`, and any changes that require updates to any of the protos in this repository should be sync'd over as well. Here are steps for updating and compiling the protos here.
+In order to support some of our custom functionality, we require some agex protobuf files to be copied into this repository. Currently, the source of truth for protos is in `agexprotocol/agex`, and any changes that require updates to any of the protos in this repository should be sync'd over as well. Here are steps for updating and compiling the protos here.
 
 1. Modify the protos in `proto/agexcometbft`.
 2. `make proto-gen`
@@ -42,7 +42,7 @@ When a new version of CometBFT is published, we may want to adopt the changes in
 3. Push the new branch.
 4. Open a PR which cherry-picks each commit in the current default branch, in order, on to the new `agex-fork-$VERSION` branch (note: you may want to consider creating multiple PRs for this process if there are difficulties or merge conflicts). For example, `git cherry-pick <commit hash>`.
 5. Get approval, and merge.
-6. Update `agex-labs/agex` by following the steps in "Making Changes to the fork" above.
+6. Update `agexprotocol/agex` by following the steps in "Making Changes to the fork" above.
 7. Set `agex-fork-$VERSION` as the [default branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-branches-in-your-repository/changing-the-default-branch) in this repository.
 
 # CometBFT
